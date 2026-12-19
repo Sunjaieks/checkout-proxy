@@ -76,6 +76,10 @@ const installFakeNpm = (env) => {
 const baseEnv = (extra = {}) => {
     const env = { ...process.env };
     delete env.NODE_OPTIONS;
+    // Jest sets FORCE_COLOR=1 in its worker processes, and `node -p 41+1` then prints the number
+    // wrapped in ANSI colour codes ("\x1b[33m42\x1b[39m"), which is not the plain "42" the probe
+    // compares against. The probes must not depend on how the test runner was started.
+    delete env.FORCE_COLOR;
     installFakeNpm(env);
     return Object.assign(env, extra);
 };

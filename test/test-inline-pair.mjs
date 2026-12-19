@@ -32,13 +32,25 @@ async function testDuplexPair() {
         let streamA, streamB;
         streamA = new Duplex({
             read() {},
-            write(chunk, enc, cb) { streamB.push(chunk); cb(); },
-            final(cb) { streamB.push(null); cb(); }
+            write(chunk, enc, cb) {
+                streamB.push(chunk);
+                cb();
+            },
+            final(cb) {
+                streamB.push(null);
+                cb();
+            }
         });
         streamB = new Duplex({
             read() {},
-            write(chunk, enc, cb) { streamA.push(chunk); cb(); },
-            final(cb) { streamA.push(null); cb(); }
+            write(chunk, enc, cb) {
+                streamA.push(chunk);
+                cb();
+            },
+            final(cb) {
+                streamA.push(null);
+                cb();
+            }
         });
 
         const h2Server = http2.createServer({ allowHTTP1: true });
@@ -103,11 +115,21 @@ async function testUnixSocket() {
 
         const cleanup = () => {
             clearTimeout(timer);
-            try { clientEnd?.destroy(); } catch {}
-            try { serverEnd?.destroy(); } catch {}
-            try { pairServer?.close(); } catch {}
-            try { h2Server.close(); } catch {}
-            try { fs.unlinkSync(sockPath); } catch {}
+            try {
+                clientEnd?.destroy();
+            } catch {}
+            try {
+                serverEnd?.destroy();
+            } catch {}
+            try {
+                pairServer?.close();
+            } catch {}
+            try {
+                h2Server.close();
+            } catch {}
+            try {
+                fs.unlinkSync(sockPath);
+            } catch {}
         };
 
         h2Server.on('request', (req, res) => {
@@ -164,11 +186,21 @@ async function testUnixSocketH2() {
 
         const cleanup = () => {
             clearTimeout(timer);
-            try { clientEnd?.destroy(); } catch {}
-            try { serverEnd?.destroy(); } catch {}
-            try { pairServer?.close(); } catch {}
-            try { h2Server.close(); } catch {}
-            try { fs.unlinkSync(sockPath); } catch {}
+            try {
+                clientEnd?.destroy();
+            } catch {}
+            try {
+                serverEnd?.destroy();
+            } catch {}
+            try {
+                pairServer?.close();
+            } catch {}
+            try {
+                h2Server.close();
+            } catch {}
+            try {
+                fs.unlinkSync(sockPath);
+            } catch {}
         };
 
         h2Server.on('request', (req, res) => {

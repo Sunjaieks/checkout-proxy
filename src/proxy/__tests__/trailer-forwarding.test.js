@@ -194,8 +194,7 @@ describe('Trailer Forwarding Integration Test', () => {
 
             assert.ok(!('content-length' in result.headers), 'Expected no content-length when forwarding trailers');
             assert.ok(
-                typeof result.headers['transfer-encoding'] === 'string' &&
-                    /chunked/i.test(result.headers['transfer-encoding']),
+                typeof result.headers['transfer-encoding'] === 'string' && /chunked/i.test(result.headers['transfer-encoding']),
                 `Expected transfer-encoding chunked, got: ${JSON.stringify(result.headers['transfer-encoding'])}`
             );
 

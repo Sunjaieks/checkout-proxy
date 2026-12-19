@@ -700,11 +700,9 @@ export class JsonTableComponent {
             event.stopPropagation();
 
             // Get all editors
-            const editors = [
-                { editor: this.entryEditor },
-                { editor: this.reqBodyEditor },
-                { editor: this.resBodyEditor }
-            ].filter((e) => e.editor?.container);
+            const editors = [{ editor: this.entryEditor }, { editor: this.reqBodyEditor }, { editor: this.resBodyEditor }].filter(
+                (e) => e.editor?.container
+            );
 
             const activeElement = document.activeElement;
             const hideSearchBox = [];
@@ -733,11 +731,7 @@ export class JsonTableComponent {
         let headerObj = headers;
         if (typeof headerObj !== 'object') return false;
         for (const [key, value] of Object.entries(headerObj)) {
-            if (
-                key.toLowerCase() === 'content-type' &&
-                typeof value === 'string' &&
-                value.toLowerCase().includes('json')
-            ) {
+            if (key.toLowerCase() === 'content-type' && typeof value === 'string' && value.toLowerCase().includes('json')) {
                 return true;
             }
         }
@@ -1253,10 +1247,7 @@ export class JsonTableComponent {
         const visibleOrderedColumns = this.settings.columnOrder.filter(
             (c) => this.settings.visibleColumns.includes(c) && this.allKeys.has(c) && !this.isInternalKey(c)
         );
-        if (
-            !visibleOrderedColumns.includes(this.options.fixedFirstColumn) &&
-            this.allKeys.has(this.options.fixedFirstColumn)
-        ) {
+        if (!visibleOrderedColumns.includes(this.options.fixedFirstColumn) && this.allKeys.has(this.options.fixedFirstColumn)) {
             visibleOrderedColumns.unshift(this.options.fixedFirstColumn);
         }
 
@@ -1382,8 +1373,7 @@ export class JsonTableComponent {
         const visibleColumns = this.settings.columnOrder.filter(
             (c) => this.settings.visibleColumns.includes(c) && this.allKeys.has(c) && !this.isInternalKey(c)
         );
-        const allWrapped =
-            visibleColumns.length > 0 && visibleColumns.every((col) => this.settings.wrapColumns.includes(col));
+        const allWrapped = visibleColumns.length > 0 && visibleColumns.every((col) => this.settings.wrapColumns.includes(col));
 
         // Update Wrap All checkbox
         const wrapAllCheckbox = this.toolbar.querySelector('.json-table-wrap-toggle input');
@@ -1408,10 +1398,7 @@ export class JsonTableComponent {
         );
 
         // Ensure fixed column is first
-        if (
-            !visibleOrderedColumns.includes(this.options.fixedFirstColumn) &&
-            this.allKeys.has(this.options.fixedFirstColumn)
-        ) {
+        if (!visibleOrderedColumns.includes(this.options.fixedFirstColumn) && this.allKeys.has(this.options.fixedFirstColumn)) {
             visibleOrderedColumns.unshift(this.options.fixedFirstColumn);
         }
 
@@ -1505,10 +1492,7 @@ export class JsonTableComponent {
             (c) => this.settings.visibleColumns.includes(c) && this.allKeys.has(c) && !this.isInternalKey(c)
         );
 
-        if (
-            !visibleOrderedColumns.includes(this.options.fixedFirstColumn) &&
-            this.allKeys.has(this.options.fixedFirstColumn)
-        ) {
+        if (!visibleOrderedColumns.includes(this.options.fixedFirstColumn) && this.allKeys.has(this.options.fixedFirstColumn)) {
             visibleOrderedColumns.unshift(this.options.fixedFirstColumn);
         }
 
@@ -1551,10 +1535,7 @@ export class JsonTableComponent {
             (c) => this.settings.visibleColumns.includes(c) && this.allKeys.has(c) && !this.isInternalKey(c)
         );
 
-        if (
-            !visibleOrderedColumns.includes(this.options.fixedFirstColumn) &&
-            this.allKeys.has(this.options.fixedFirstColumn)
-        ) {
+        if (!visibleOrderedColumns.includes(this.options.fixedFirstColumn) && this.allKeys.has(this.options.fixedFirstColumn)) {
             visibleOrderedColumns.unshift(this.options.fixedFirstColumn);
         }
 

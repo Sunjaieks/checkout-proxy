@@ -58,13 +58,16 @@ function createUnixPairFactory() {
         server.listen(sockPath, () => {
             console.log(`[PairFactory] Listening on Unix socket: ${sockPath}`);
             resolve({
-                getPair: () => new Promise((res) => {
-                    const clientEnd = net.connect(sockPath, () => {});
-                    pendingPairs.push({ resolve: (serverEnd) => res([clientEnd, serverEnd]) });
-                }),
+                getPair: () =>
+                    new Promise((res) => {
+                        const clientEnd = net.connect(sockPath, () => {});
+                        pendingPairs.push({ resolve: (serverEnd) => res([clientEnd, serverEnd]) });
+                    }),
                 close: () => {
                     server.close();
-                    try { fs.unlinkSync(sockPath); } catch {}
+                    try {
+                        fs.unlinkSync(sockPath);
+                    } catch {}
                 }
             });
         });
@@ -143,27 +146,31 @@ async function testFullMitmH2() {
     // --- Concurrent clients test ---
     console.log('\n  --- Concurrent 5-client test ---');
     const results = await Promise.all(
-        Array.from({ length: 5 }, (_, i) => new Promise((resolve) => {
-            const timer = setTimeout(() => resolve(`TIMEOUT-${i}`), TIMEOUT);
-            const session = http2.connect(`https://localhost:${port}`, {
-                rejectUnauthorized: false
-            });
-            session.on('error', (e) => console.log(`  [client-${i}] session error: ${e.message}`));
-            const req = session.request({ ':path': `/concurrent-${i}` });
-            const chunks = [];
-            req.on('data', (c) => chunks.push(c));
-            req.on('end', () => {
-                clearTimeout(timer);
-                const body = Buffer.concat(chunks).toString();
-                session.close();
-                resolve(body);
-            });
-            req.on('error', (e) => {
-                clearTimeout(timer);
-                resolve(`ERROR-${i}: ${e.message}`);
-            });
-            req.end();
-        }))
+        Array.from(
+            { length: 5 },
+            (_, i) =>
+                new Promise((resolve) => {
+                    const timer = setTimeout(() => resolve(`TIMEOUT-${i}`), TIMEOUT);
+                    const session = http2.connect(`https://localhost:${port}`, {
+                        rejectUnauthorized: false
+                    });
+                    session.on('error', (e) => console.log(`  [client-${i}] session error: ${e.message}`));
+                    const req = session.request({ ':path': `/concurrent-${i}` });
+                    const chunks = [];
+                    req.on('data', (c) => chunks.push(c));
+                    req.on('end', () => {
+                        clearTimeout(timer);
+                        const body = Buffer.concat(chunks).toString();
+                        session.close();
+                        resolve(body);
+                    });
+                    req.on('error', (e) => {
+                        clearTimeout(timer);
+                        resolve(`ERROR-${i}: ${e.message}`);
+                    });
+                    req.end();
+                })
+        )
     );
 
     console.log(`  [concurrent results]: ${JSON.stringify(results)}`);

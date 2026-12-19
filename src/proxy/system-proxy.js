@@ -15,9 +15,7 @@ const getMacProxyStatus = async () => {
     const services = ['Ethernet', 'Wi-Fi'];
     for (const service of services) {
         const httpProxy = await executeCommand(`networksetup -getwebproxy "${service}"`).catch((e) => logError(e));
-        const httpsProxy = await executeCommand(`networksetup -getsecurewebproxy "${service}"`).catch((e) =>
-            logError(e)
-        );
+        const httpsProxy = await executeCommand(`networksetup -getsecurewebproxy "${service}"`).catch((e) => logError(e));
         const httpEnabled = /Enabled: Yes/.test(httpProxy);
         const httpsEnabled = /Enabled: Yes/.test(httpsProxy);
         // const httpServer = httpProxy.match(/Server: (.*)\n/)?.[1] === PROXY_SERVER;
@@ -75,8 +73,12 @@ const disableMacProxy = async () => {
         try {
             // Clear server/port then disable state in one shell invocation.
             // -setwebproxy implicitly enables the proxy, so -setwebproxystate off must follow.
-            await executeCommand(`networksetup -setwebproxy "${service}" "" 0 && networksetup -setwebproxystate "${service}" off`);
-            await executeCommand(`networksetup -setsecurewebproxy "${service}" "" 0 && networksetup -setsecurewebproxystate "${service}" off`);
+            await executeCommand(
+                `networksetup -setwebproxy "${service}" "" 0 && networksetup -setwebproxystate "${service}" off`
+            );
+            await executeCommand(
+                `networksetup -setsecurewebproxy "${service}" "" 0 && networksetup -setsecurewebproxystate "${service}" off`
+            );
         } catch (e) {
             logError(e);
             errorServiceCount++;

@@ -6,8 +6,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     importConfig: () => ipcRenderer.invoke('import-config'),
     exportConfig: () => ipcRenderer.invoke('export-config'),
     stopProxyServers: () => ipcRenderer.send('stop-proxy-servers'),
-    startProxyProfile: (index, toBeDecided) => ipcRenderer.send('start-proxy-profile', index, toBeDecided),
-    editProxyProfile: (index) => ipcRenderer.send('edit-proxy-profile', index),
+    startProxyProfile: (index, toBeDecided, name) => ipcRenderer.send('start-proxy-profile', index, toBeDecided, name),
+    editProxyProfile: (index, mode) => ipcRenderer.send('edit-proxy-profile', index, mode),
+    confirmRemoveProfile: (name) => ipcRenderer.invoke('confirm-remove-profile', name),
+    moveProfile: (index, step, name) => ipcRenderer.invoke('move-profile', index, step, name),
 
     // More popup actions
     openHelp: () => ipcRenderer.invoke('open-help'),
@@ -22,6 +24,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     openAiDesktop: () => ipcRenderer.invoke('open-ai-desktop'),
     getSystemProxyStatus: () => ipcRenderer.invoke('get-system-proxy-status'),
     toggleSystemProxy: (enable) => ipcRenderer.invoke('toggle-system-proxy', enable),
+    getEvidenceMode: () => ipcRenderer.invoke('get-evidence-mode'),
+    setEvidenceMode: (enable) => ipcRenderer.invoke('set-evidence-mode', enable),
 
     // Console window
     openConsole: () => ipcRenderer.send('open-console'),
@@ -62,9 +66,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
     // Main process to Renderer(s)
     onConfigUpdated: (callback) =>
-        ipcRenderer.on('config-updated', (_event, config, profileColors, status) =>
-            callback(config, profileColors, status)
-        ),
+        ipcRenderer.on('config-updated', (_event, config, profileColors, status) => callback(config, profileColors, status)),
     onProxyStatusUpdate: (callback) => ipcRenderer.on('proxy-status-update', (_event, status) => callback(status)),
 
     openExternalLink: (url) => ipcRenderer.send('open-external-link', url),

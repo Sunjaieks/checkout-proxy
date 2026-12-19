@@ -24,7 +24,7 @@
     border-radius: 8px 8px 0 0;
 }
 
-.config-form[style*="--icon-color"] {
+.config-form[style*='--icon-color'] {
     border-left: 3px solid var(--icon-color);
     border-radius: 0;
     position: relative;
@@ -53,7 +53,7 @@
     row-gap: 10px;
 }
 
-.config-form-section-body>* {
+.config-form-section-body > * {
     margin-bottom: 0;
 }
 
@@ -80,7 +80,7 @@
     color: #fff;
 }
 
-.config-form[style*="--icon-color"] {
+.config-form[style*='--icon-color'] {
     .config-form-help-btn {
         color: var(--icon-color);
     }
@@ -106,7 +106,7 @@
     justify-content: space-between;
 }
 
-.config-form-field-row>.config-form-label {
+.config-form-field-row > .config-form-label {
     margin-bottom: 0;
 }
 
@@ -217,7 +217,7 @@
 }
 
 .config-form-slider::before {
-    content: "";
+    content: '';
     position: absolute;
     height: 14px;
     width: 14px;
@@ -228,11 +228,11 @@
     border-radius: 50%;
 }
 
-.config-form-switch input:checked+.config-form-slider {
+.config-form-switch input:checked + .config-form-slider {
     background-color: #3498db;
 }
 
-.config-form-switch input:checked+.config-form-slider::before {
+.config-form-switch input:checked + .config-form-slider::before {
     transform: translateX(16px);
 }
 
@@ -415,7 +415,7 @@
     color: #333;
 }
 
-.config-form-tag>.config-form-delete-btn {
+.config-form-tag > .config-form-delete-btn {
     font-size: 11px;
     padding: 0 3px;
     line-height: 1;
@@ -559,10 +559,11 @@
 }
 
 /* Host rules side by side */
-.config-form-host-rules-row, .config-form-hack-row {
+.config-form-host-rules-row,
+.config-form-hack-row {
     display: flex;
     gap: 12px;
-    &>.config-form-field {
+    & > .config-form-field {
         flex: 1;
         min-width: 0;
     }
@@ -604,14 +605,14 @@
     display: flex;
     gap: 12px;
     align-items: flex-end;
-    &>.config-form-field {
+    & > .config-form-field {
         margin-bottom: 0;
         min-width: 0;
     }
-    &>.config-form-field:first-child {
+    & > .config-form-field:first-child {
         flex: 1;
     }
-    &>.config-form-field:last-child {
+    & > .config-form-field:last-child {
         flex: 0 0 140px;
     }
 }
@@ -662,7 +663,7 @@
     border: 1px solid #d0e3f7;
 }
 
-.config-form-copy-dropdown>label {
+.config-form-copy-dropdown > label {
     display: block;
     font-size: 0.78em;
     font-weight: 600;
@@ -702,7 +703,9 @@
     justify-content: center;
     opacity: 0;
     visibility: hidden;
-    transition: opacity 0.3s ease-in-out, visibility 0.3s;
+    transition:
+        opacity 0.3s ease-in-out,
+        visibility 0.3s;
 }
 
 .config-form-help-modal.visible {
@@ -805,7 +808,7 @@
     color: #fff;
     padding: 3px 16px;
     border-radius: 4px;
-    font-size: 0.80em;
+    font-size: 0.8em;
     font-weight: 580;
     z-index: 1;
     opacity: 0;

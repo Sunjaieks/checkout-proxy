@@ -3,7 +3,6 @@ const path = require('path');
 const babelParser = require('@babel/parser');
 const traverse = require('@babel/traverse').default;
 const generator = require('@babel/generator').default;
-const terser = require('terser');
 
 async function processFile(filePath) {
     try {
@@ -15,7 +14,7 @@ async function processFile(filePath) {
 
         // to AST
         const ast = babelParser.parse(originalCode, {
-            sourceType: 'module', // support import/export
+            sourceType: 'module' // support import/export
         });
 
         const functionsMap = {};
@@ -23,24 +22,20 @@ async function processFile(filePath) {
 
         console.log('processing...');
 
-        // traverse AST and find all function declarations and expressions
-         traverse(ast, {
-            // find: function add() { ... }
-             FunctionDeclaration(path) {
-                const functionName = path.node.id.name;
-                 processingPromises.push(processNode(functionName, path.node, functionsMap));
-            },
-            // find: const multiply = function() { ... } or const fetch = async () => { ... }
-             VariableDeclarator(path) {
+        // traverse AST and find the outermost `const xxx = () => {...}` arrow functions
+        traverse(ast, {
+            // find: const fetch = async () => { ... }
+            // only the outermost ones: skip helpers nested inside another function/block, `function`s, `let`/`var`
+            VariableDeclarator(path) {
                 if (
-                    path.node.init &&
-                    (path.node.init.type === 'FunctionExpression' ||
-                        path.node.init.type === 'ArrowFunctionExpression')
+                    path.scope.path.isProgram() &&
+                    path.parent.kind === 'const' &&
+                    path.node.init?.type === 'ArrowFunctionExpression'
                 ) {
                     const functionName = path.node.id.name;
                     processingPromises.push(processNode(functionName, path.node.init, functionsMap));
                 }
-            },
+            }
         });
 
         await Promise.all(processingPromises);
@@ -53,7 +48,6 @@ async function processFile(filePath) {
         await fs.writeFile(filePath, finalCode, 'utf-8');
 
         console.log(`succeed!`);
-
     } catch (error) {
         console.error('error:', error);
     }
@@ -62,26 +56,17 @@ async function processFile(filePath) {
 async function processNode(name, node, map) {
     if (!name || !node) return;
 
-    // 1. generate function from AST node
-    const { code: functionCode } = generator(node, { comments: false });
+    const { code } = generator(
+        { ...node, leadingComments: null, trailingComments: null },
+        {
+            minified: true,
+            comments: true,
+            jsescOption: { minimal: true, quotes: 'single' }
+        }
+    );
 
-    // 2. use Terser to compress
-    //    mangle: false keep variable names and function names
-    //    compress: false avoid code transformation, only minify
-    const result = await terser.minify(functionCode, {
-        mangle: false,
-        compress: false,
-        output: {
-            comments: false,
-            semicolons: false,
-            quote_style: 3
-        },
-    });
-
-    if (result.code) {
-        map[name] = node.type === 'ArrowFunctionExpression'
-            ? `(${result.code.replace(/;$/, '')})`
-            : result.code;
+    if (code) {
+        map[name] = node.type === 'ArrowFunctionExpression' ? `(${code.replace(/;$/, '')})` : code;
     }
 }
 

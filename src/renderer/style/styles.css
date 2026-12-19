@@ -9,7 +9,7 @@ ul {
 }
 
 body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
     margin: 0;
     padding: 2px 10px 15px 10px;
     background-color: #f4f7f6;
@@ -23,7 +23,7 @@ p {
     margin-bottom: 10px;
 }
 
-input[type="checkbox" i] {
+input[type='checkbox' i] {
     margin: 0;
 }
 
@@ -77,19 +77,19 @@ input[type="checkbox" i] {
     font-size: 0.8em;
     color: #777;
     margin-bottom: 3px;
-    margin-right: 2px
+    margin-right: 2px;
 }
 
 .status-info #app-port {
     font-size: 0.8em;
     color: grey;
-    margin-right: 2px
+    margin-right: 2px;
 }
 
 .status-info #activePlaceholder {
     font-size: 0.9em;
     color: grey;
-    margin-right: 2px
+    margin-right: 2px;
 }
 
 .active-profile-name {
@@ -143,12 +143,18 @@ input[type="checkbox" i] {
     border: 2px solid transparent;
     border-radius: 8px;
     cursor: pointer;
-    transition: background 0.2s ease, border-color 0.2s ease, transform 0.15s ease, box-shadow 0.2s ease;
+    transition:
+        background 0.2s ease,
+        border-color 0.2s ease,
+        transform 0.15s ease,
+        box-shadow 0.2s ease;
 }
 
 .btn-ai-svg {
     width: 40px;
-    transition: filter 0.2s ease, transform 0.15s ease;
+    transition:
+        filter 0.2s ease,
+        transform 0.15s ease;
 }
 
 .btn-ai-desktop-icon:hover {
@@ -170,7 +176,7 @@ input[type="checkbox" i] {
 }
 
 .btn-ai-desktop-icon:active .btn-ai-svg {
-    transform: scale(1.0);
+    transform: scale(1);
 }
 
 button {
@@ -245,12 +251,12 @@ button {
     cursor: pointer;
 
     &::before {
-        content: "";
+        content: '';
         position: absolute;
         inset: 0;
         background: linear-gradient(to right, #ffffff 0%, #ffebda 50%, #ffebda 100%);
         opacity: 0;
-        transition: opacity .2s ease-in-out;
+        transition: opacity 0.2s ease-in-out;
         will-change: opacity;
         pointer-events: none;
         z-index: 0;
@@ -274,7 +280,7 @@ button {
     }
 }
 
-.profile-item>* {
+.profile-item > * {
     position: relative;
     z-index: 1;
 }
@@ -287,7 +293,7 @@ button {
     background: linear-gradient(to right, var(--line-color) 0%, white 100%);
     background-repeat: no-repeat;
     background-size: 0 100%;
-    animation: profileLineFill .4s ease-out forwards;
+    animation: profileLineFill 0.4s ease-out forwards;
 }
 
 @keyframes profileLineFill {
@@ -330,7 +336,7 @@ button {
     color: #fff;
     padding: 3px 16px;
     border-radius: 4px;
-    font-size: 0.80em;
+    font-size: 0.8em;
     font-weight: 580;
     z-index: 1000;
     opacity: 0;
@@ -342,21 +348,162 @@ button {
     opacity: 1;
 }
 
-.profile-edit-icon {
-    background-image: url('../static/edit.svg');
-    background-repeat: no-repeat;
-    background-position: center;
-    background-size: contain;
-    min-width: 14px;
-    width: 14px;
-    height: 14px;
-    display: inline-block;
+.profile-actions-cluster {
+    --profile-action-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --profile-action-ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+    --profile-action-base: #a8a8a8;
+    --profile-action-divider: rgba(31, 35, 40, 0.07);
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    padding: 0 2px;
+    border: 1px solid rgba(31, 35, 40, 0.09);
+    border-radius: 10px;
+    background-color: transparent;
+    /* The negative vertical margins leave the row height as it was. */
+    margin: -2px 0 -2px 2px;
+    transition:
+        border-color 120ms ease,
+        background-color 120ms ease,
+        box-shadow 120ms ease;
+}
 
+.profile-actions-cluster.expanded,
+.profile-item .profile-actions-cluster:hover {
+    --profile-action-base: #808080;
+    --profile-action-divider: #eaecef;
+    border-color: #e1e4e8;
+    background-color: #ffffff;
+}
+
+.profile-item .profile-actions-cluster:hover {
+    border-color: #d0d7de;
+    box-shadow: 0 1px 3px rgba(27, 31, 35, 0.1);
+}
+
+.profile-action-icon {
+    --profile-action-color: var(--profile-action-base, #808080);
+    flex-shrink: 0;
+    width: 18px;
+    height: 18px;
+    background-color: var(--profile-action-color);
+    mask-size: 14px 14px;
+    mask-repeat: no-repeat;
+    mask-position: center;
+    cursor: pointer;
+    transition: background-color 120ms ease;
+
+    &:hover {
+        --profile-action-color: #5c5c5c;
+    }
+
+    &[aria-disabled='true'] {
+        --profile-action-color: #c4c4c4;
+        cursor: default;
+    }
+}
+
+.profile-edit-icon {
+    mask-image: url('../static/edit.svg');
+}
+
+.profile-more-icon {
+    mask-image: url('../static/more.svg');
+    position: absolute;
+    top: 0;
+    left: 0;
+}
+
+.profile-copy-icon {
+    mask-image: url('../static/copy.svg');
+}
+
+.profile-move-up-icon {
+    mask-image: url('../static/move-up.svg');
+}
+
+.profile-move-down-icon {
+    mask-image: url('../static/move-down.svg');
+}
+
+.profile-delete-icon {
+    mask-image: url('../static/delete.svg');
+
+    &:hover {
+        --profile-action-color: #d9534f;
+    }
+}
+
+.profile-action-slot {
+    position: relative;
+    display: inline-flex;
+    max-width: 18px;
+    overflow: hidden;
+    box-shadow: inset 1px 0 0 var(--profile-action-divider);
+    transition: max-width 180ms var(--profile-action-ease-in-out);
+
+    & > .profile-action-icon {
+        transition:
+            background-color 120ms ease,
+            opacity 160ms var(--profile-action-ease-in-out),
+            transform 160ms var(--profile-action-ease-in-out);
+    }
+
+    & > .profile-action-icon:not(.profile-more-icon) {
+        opacity: 0;
+        transform: scale(0.6);
+        pointer-events: none;
+    }
+}
+
+.profile-actions-cluster.expanded .profile-action-slot {
+    max-width: 72px;
+    transition: max-width 200ms var(--profile-action-ease-out);
+
+    & > .profile-action-icon {
+        transition:
+            background-color 120ms ease,
+            opacity 200ms var(--profile-action-ease-out),
+            transform 200ms var(--profile-action-ease-out);
+    }
+
+    & > .profile-more-icon {
+        opacity: 0;
+        transform: scale(0.6);
+        pointer-events: none;
+    }
+
+    & > .profile-action-icon:not(.profile-more-icon) {
+        opacity: 1;
+        transform: none;
+        pointer-events: auto;
+    }
+
+    & > .profile-move-up-icon {
+        transition-delay: 0s, 25ms, 25ms;
+    }
+
+    & > .profile-move-down-icon {
+        transition-delay: 0s, 50ms, 50ms;
+    }
+
+    & > .profile-delete-icon {
+        transition-delay: 0s, 75ms, 75ms;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .profile-actions-cluster,
+    .profile-action-slot,
+    .profile-action-icon {
+        transition: none !important;
+    }
 }
 
 .profile-anchor-icon {
     width: 15px;
     height: 15px;
+    flex-shrink: 0;
     display: inline-block;
     margin-right: 5px;
     margin-top: 2px;
@@ -375,10 +522,6 @@ button {
     mask-size: contain;
     mask-repeat: no-repeat;
     mask-position: center;
-}
-
-.profile-edit-icon:hover {
-    cursor: pointer;
 }
 
 .profile-actions button {
@@ -404,6 +547,8 @@ button {
     align-items: flex-start;
     flex-direction: column;
     max-width: 84%;
+    /* Without it a very long name makes this row's Start button sit 5px right of the others. */
+    min-width: 0;
 }
 
 .profile-left-top-container {
@@ -504,7 +649,7 @@ button {
     }
 
     &:not(:first-child)::after {
-        content: "";
+        content: '';
         position: absolute;
         left: 0;
         top: 8px;
@@ -618,7 +763,7 @@ button {
     overflow-x: auto;
 }
 
-.markdown-body pre>code {
+.markdown-body pre > code {
     display: block;
     padding: 10px;
     /* Source formatting matters in a code block, so scroll it rather than reflow it —
@@ -669,7 +814,6 @@ button {
     font-style: italic;
 }
 
-
 .overlay {
     position: fixed;
     top: 0;
@@ -680,7 +824,9 @@ button {
     z-index: 100;
     opacity: 0;
     visibility: hidden;
-    transition: opacity 0.3s ease-in-out, visibility 0.3s;
+    transition:
+        opacity 0.3s ease-in-out,
+        visibility 0.3s;
 
     &.active {
         opacity: 1;
@@ -748,7 +894,9 @@ button {
     border: 1px solid #ccc;
     border-radius: 4px;
     font-size: 1em;
-    transition: border-color 0.3s, box-shadow 0.3s;
+    transition:
+        border-color 0.3s,
+        box-shadow 0.3s;
 }
 
 .placeholder-input:focus {
@@ -833,7 +981,6 @@ button {
 }
 
 @keyframes bounce {
-
     0%,
     100% {
         transform: translateY(0);
@@ -907,7 +1054,7 @@ button {
     padding: 8px 16px;
     background: linear-gradient(135deg, #3498db 0%, #2980b9 100%);
     color: #ffffff;
-    box-shadow: 0 3px 10px rgba(52, 152, 219, 0.30);
+    box-shadow: 0 3px 10px rgba(52, 152, 219, 0.3);
     flex-wrap: wrap;
 }
 
@@ -989,7 +1136,7 @@ button {
     z-index: 101;
     padding: 4px 0;
 
-    >* {
+    > * {
         position: relative;
         z-index: 102;
     }
@@ -1009,12 +1156,12 @@ button {
     text-align: left;
 
     &::before {
-        content: "";
+        content: '';
         position: absolute;
         inset: 0;
         background: linear-gradient(to right, #ffffff 0%, #ffebda 50%, #ffebda 100%);
         opacity: 0;
-        transition: opacity .4s ease-in-out;
+        transition: opacity 0.4s ease-in-out;
         will-change: opacity;
         pointer-events: none;
         z-index: -1;
@@ -1054,6 +1201,11 @@ button {
     animation: popupFadeIn 0.2s ease-out;
 }
 
+#tools-popup {
+    width: 460px;
+    max-width: calc(100vw - 40px);
+}
+
 #tools-overlay.active .tools-popup {
     display: block;
 }
@@ -1074,6 +1226,31 @@ button {
     display: flex;
     flex-direction: column;
     gap: 10px;
+}
+
+/* Four tools in a 2x2 grid keep the popup short; a lone last tool spans the full row. */
+#tools-popup .tools-popup-content {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+#tools-popup .tools-popup-content:has(> .tools-popup-btn[hidden]) > .tools-popup-btn:nth-child(3) {
+    grid-column: 1 / -1;
+}
+
+#tools-popup .tools-popup-btn {
+    padding: 11px 12px;
+}
+
+#tools-popup .tools-popup-btn-icon {
+    font-size: 1.5em;
+    margin-right: 10px;
+    width: 30px;
+    flex-shrink: 0;
+}
+
+.tools-popup-btn[hidden] {
+    display: none;
 }
 
 .tools-popup-btn {
@@ -1147,6 +1324,24 @@ button {
 
 .tools-btn-proxy:hover {
     background: linear-gradient(135deg, #7f8c8d 0%, #6c7a7b 100%);
+}
+
+.tools-btn-evidence {
+    background: linear-gradient(135deg, #95a5a6 0%, #7f8c8d 100%);
+    border-color: #7f8c8d;
+}
+
+.tools-btn-evidence:hover {
+    background: linear-gradient(135deg, #7f8c8d 0%, #6c7a7b 100%);
+}
+
+.tools-btn-evidence.on {
+    background: linear-gradient(135deg, #f0a030 0%, #d35400 100%);
+    border-color: #d35400;
+}
+
+.tools-btn-evidence.on:hover {
+    background: linear-gradient(135deg, #d98a1c 0%, #b84800 100%);
 }
 
 .tools-btn-ai {
