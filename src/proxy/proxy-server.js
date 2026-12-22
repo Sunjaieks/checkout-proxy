@@ -8,9 +8,11 @@ import https from 'node:https';
 import net from 'node:net';
 import crypto from 'node:crypto';
 import * as zlib from 'node:zlib';
+import { promisify } from 'node:util';
 import { URL } from 'node:url';
 import { pipeline } from 'node:stream';
 import {
+    compileProfileRouting,
     gethttpFixedRule,
     gethttpsFixedRule,
     getUrlFactor,
@@ -101,11 +103,24 @@ const RSA_KEY_BITS = 4096;
 // This turns each cache-miss cert into a cheap native sign instead of a ~400 ms keygen. Sharing one key
 // across MITM leaf certs is standard (e.g. mitmproxy) and safe here: the proxy already terminates
 // all TLS, and the trust anchor is the user-installed root CA, not the leaf key.
-let sharedLeafKeys = null; // { publicKey, keyPem } — generated lazily on first cert
+let sharedLeafKeys = null; // { publicKey, keyPem } — pre-warmed in background or generated lazily
+let sharedLeafKeysPromise = null;
+let sharedLeafKeysEpoch = 0;
+
+let directHttpAgent = null;
+let directHttpsAgent = null;
 
 const SERVER_REQUEST_TIMEOUT_SEC = 1200; // seconds
 // Reaching the target (DNS lookup + TCP connect) must not take longer, or the client gets a 504.
 const CONNECT_TIMEOUT_MS = 20_000;
+// Client first-byte / TLS ClientHello handshake timeout after CONNECT 200 is sent.
+const MITM_HANDSHAKE_TIMEOUT_MS = 30_000;
+
+const gunzipAsync = promisify(zlib.gunzip);
+const inflateAsync = promisify(zlib.inflate);
+const inflateRawAsync = promisify(zlib.inflateRaw);
+const brotliDecompressAsync = promisify(zlib.brotliDecompress);
+const zstdDecompressAsync = typeof zlib.zstdDecompress === 'function' ? promisify(zlib.zstdDecompress) : null;
 
 function generateRsaKeyPair() {
     const { publicKey: publicKeyPem, privateKey: privateKeyPem } = crypto.generateKeyPairSync('rsa', {
@@ -119,6 +134,49 @@ function generateRsaKeyPair() {
         privateKeyPem,
         nativePrivateKey: crypto.createPrivateKey(privateKeyPem)
     };
+}
+
+function generateLeafKeyPairAsync() {
+    return new Promise((resolve, reject) => {
+        crypto.generateKeyPair(
+            'rsa',
+            {
+                modulusLength: RSA_KEY_BITS,
+                publicKeyEncoding: { type: 'spki', format: 'pem' },
+                privateKeyEncoding: { type: 'pkcs1', format: 'pem' }
+            },
+            (err, publicKeyPem, privateKeyPem) => {
+                if (err) return reject(err);
+                try {
+                    resolve({
+                        publicKey: forge.pki.publicKeyFromPem(publicKeyPem),
+                        keyPem: privateKeyPem
+                    });
+                } catch (parseErr) {
+                    reject(parseErr);
+                }
+            }
+        );
+    });
+}
+
+export function ensureSharedLeafKeys() {
+    if (sharedLeafKeys) return Promise.resolve(sharedLeafKeys);
+    if (sharedLeafKeysPromise) return sharedLeafKeysPromise;
+    const epoch = sharedLeafKeysEpoch;
+    sharedLeafKeysPromise = generateLeafKeyPairAsync()
+        .then((kp) => {
+            if (epoch === sharedLeafKeysEpoch) {
+                sharedLeafKeys = kp;
+            }
+            return sharedLeafKeys ?? kp;
+        })
+        .finally(() => {
+            if (epoch === sharedLeafKeysEpoch) {
+                sharedLeafKeysPromise = null;
+            }
+        });
+    return sharedLeafKeysPromise;
 }
 
 // Sign TBSCertificate DER bytes with Node's native OpenSSL/BoringSSL RSA-SHA384 (~3.6 ms vs ~137 ms in pure-JS forge).
@@ -138,11 +196,43 @@ export function clearCertCache() {
 function clearSecureContextCache() {
     secureContextCache.clear();
     sharedLeafKeys = null;
+    sharedLeafKeysPromise = null;
+    sharedLeafKeysEpoch++;
 }
 
 export function clearAgentCache() {
     agentCache.clear();
+    if (directHttpAgent) {
+        safeDestroy(directHttpAgent, null, '[DirectHttpAgent]', true);
+        directHttpAgent = null;
+    }
+    if (directHttpsAgent) {
+        safeDestroy(directHttpsAgent, null, '[DirectHttpsAgent]', true);
+        directHttpsAgent = null;
+    }
 }
+
+const getDirectAgent = (protocol) => {
+    if (protocol === 'https') {
+        if (!directHttpsAgent) {
+            directHttpsAgent = new https.Agent({
+                keepAlive: true,
+                lookup: lookupCached,
+                timeout: SERVER_REQUEST_TIMEOUT_SEC * 1000,
+                rejectUnauthorized: false
+            });
+        }
+        return directHttpsAgent;
+    }
+    if (!directHttpAgent) {
+        directHttpAgent = new http.Agent({
+            keepAlive: true,
+            lookup: lookupCached,
+            timeout: SERVER_REQUEST_TIMEOUT_SEC * 1000
+        });
+    }
+    return directHttpAgent;
+};
 
 export function generateRootCA() {
     const keys = generateRsaKeyPair();
@@ -235,8 +325,9 @@ export const setConsoleLogCallback = (callback) => {
     consoleLogCallback = callback;
 };
 
-export const setBodyStorageCallback = (callback) => {
+export const setBodyStorageCallback = (callback, { lazy = false } = {}) => {
     bodyStorageCallback = callback;
+    bodyStorageLazyMode = Boolean(callback && lazy);
 };
 
 // Response hack run on every rule-matched response while Evidence Mode is on, BEFORE the rule's
@@ -471,6 +562,7 @@ const getProxyAgent = (protocol, proxyUrl) => {
 // Request logging helper - logs MITM'd requests to console window
 let consoleLogCallback = null;
 let bodyStorageCallback = null;
+let bodyStorageLazyMode = false;
 const MAX_FIELD_LENGTH = 10240; // 10k characters max per field
 const BODY_COLLECT_TIMEOUT_MS = 30_000; // 30 seconds max to collect body
 const FIELD_TRUNCATION_SUFFIX = '... [[Checkout-Proxy]Field Truncated: over 10kb]';
@@ -546,6 +638,20 @@ const storeBodyData = (id, type, body, shouldLog) => {
     bodyStorageCallback(id, type, body);
 };
 
+const storeBodyPayload = (id, type, payload, shouldLog) => {
+    if (!shouldLog || !bodyStorageCallback || !id) return;
+    if (bodyStorageLazyMode) {
+        bodyStorageCallback(id, type, payload);
+        return;
+    }
+    const activeCb = bodyStorageCallback;
+    resolveStoredBody(payload).then((text) => {
+        if (bodyStorageCallback === activeCb) {
+            activeCb(id, type, text);
+        }
+    });
+};
+
 const eucJpDecodeForDisplay = createMultibyteDecoder('euc-jp', true);
 const decodeBufferToString = (buffer, charset) => {
     const prefix = buffer.msg ? `${buffer.msg}\n\n` : '';
@@ -558,14 +664,14 @@ const decodeBufferToString = (buffer, charset) => {
 // Bounded so a small compressed body (a zip bomb) cannot decode into gigabytes just for display.
 const CONSOLE_DECOMPRESS_LIMIT = { maxOutputLength: MAX_REWRITE_DECODED_BYTES };
 
-const decompressBuffer = (buffer, encoding) => {
+const decompressBufferAsync = async (buffer, encoding) => {
     if (encoding === 'gzip' || encoding === 'x-gzip') {
         try {
-            return { decomp: zlib.gunzipSync(buffer, CONSOLE_DECOMPRESS_LIMIT) };
+            return { decomp: await gunzipAsync(buffer, CONSOLE_DECOMPRESS_LIMIT) };
         } catch (e) {
             if (e.code === 'Z_BUF_ERROR') {
                 return {
-                    decomp: zlib.inflateRawSync(buffer.subarray(10), {
+                    decomp: await inflateRawAsync(buffer.subarray(10), {
                         ...CONSOLE_DECOMPRESS_LIMIT,
                         finishFlush: zlib.constants.Z_SYNC_FLUSH
                     }),
@@ -576,30 +682,101 @@ const decompressBuffer = (buffer, encoding) => {
         }
     } else if (encoding === 'deflate') {
         try {
-            return { decomp: zlib.inflateSync(buffer, CONSOLE_DECOMPRESS_LIMIT) };
+            return { decomp: await inflateAsync(buffer, CONSOLE_DECOMPRESS_LIMIT) };
         } catch (e) {
             if (e.code === 'ERR_BUFFER_TOO_LARGE') throw e;
             return {
-                decomp: zlib.inflateRawSync(buffer, CONSOLE_DECOMPRESS_LIMIT),
+                decomp: await inflateRawAsync(buffer, CONSOLE_DECOMPRESS_LIMIT),
                 msg: '[Checkout-Proxy]Failed to inflateSync, falling back to inflateRawSync'
             };
         }
     } else if (encoding === 'br') {
         try {
-            return { decomp: zlib.brotliDecompressSync(buffer, CONSOLE_DECOMPRESS_LIMIT) };
+            return { decomp: await brotliDecompressAsync(buffer, CONSOLE_DECOMPRESS_LIMIT) };
         } catch (e) {
             if (e.code === 'ERR_BUFFER_TOO_LARGE') throw e;
             return {
-                decomp: zlib.brotliDecompressSync(buffer, {
+                decomp: await brotliDecompressAsync(buffer, {
                     ...CONSOLE_DECOMPRESS_LIMIT,
                     finishFlush: zlib.constants.BROTLI_OPERATION_FLUSH
                 }),
                 msg: '[Checkout-Proxy]Brotli decompression error - attempted partial decompression with BROTLI_OPERATION_FLUSH'
             };
         }
+    } else if (encoding === 'zstd' && zstdDecompressAsync) {
+        try {
+            return { decomp: await zstdDecompressAsync(buffer, CONSOLE_DECOMPRESS_LIMIT) };
+        } catch (e) {
+            if (e.code === 'ERR_BUFFER_TOO_LARGE') throw e;
+            try {
+                const partial = await zstdDecompressAsync(buffer, {
+                    ...CONSOLE_DECOMPRESS_LIMIT,
+                    finishFlush: zlib.constants.ZSTD_e_flush
+                });
+                if (partial.length > 0) {
+                    return {
+                        decomp: partial,
+                        msg: '[Checkout-Proxy]Zstd decompression error - attempted partial decompression with ZSTD_e_flush'
+                    };
+                }
+            } catch {
+                // fall through and report original zstd error
+            }
+            throw e;
+        }
     }
     return { decomp: null };
 };
+
+/**
+ * Resolve a recorded body payload into its display string on demand (asynchronously off the main loop).
+ */
+export async function resolveStoredBody(stored) {
+    if (stored === undefined || stored === null) return null;
+    if (typeof stored === 'string') return stored;
+    if (stored.__lazyUtf8 && Buffer.isBuffer(stored.buffer)) {
+        return stored.buffer.toString('utf8');
+    }
+    if (!stored.__lazyBody || !Buffer.isBuffer(stored.buffer)) {
+        return String(stored);
+    }
+
+    const { buffer, isCompressed, contentEncoding, contentType, charset, prefix = '', streamTooBig, timedOut } = stored;
+    const streamTooBigPrefix = streamTooBig ? RAW_STREAM_TOO_BIG_PREFIX : '';
+    const timeoutPrefix = timedOut ? COLLECT_TIMEOUT_PREFIX : '';
+    try {
+        let decompressedResult;
+        if (isCompressed && buffer.length > 0) {
+            decompressedResult = await decompressBufferAsync(buffer, contentEncoding);
+            if (!decompressedResult.decomp) {
+                return `${prefix}${timeoutPrefix}[Checkout-Proxy]Unsupported compression(${contentEncoding})...`;
+            }
+        } else {
+            decompressedResult = { decomp: buffer };
+        }
+        let bodyStr = decodeBufferToString(decompressedResult, charset);
+        // Re-decode based on HTML meta charset when Content-Type didn't specify one
+        if (!charset && contentType) {
+            const mimeType = contentType.split(';')[0].trim().toLowerCase();
+            if (mimeType === 'text/html' || mimeType === 'application/xhtml+xml') {
+                const metaCharset = parseMetaCharset(bodyStr);
+                if (metaCharset && !isUtf8Charset(metaCharset) && isSupportedCharset(metaCharset)) {
+                    bodyStr = decodeBufferToString(decompressedResult, metaCharset);
+                }
+            }
+        }
+        if (bodyStr.length > MAX_BODY_SIZE) {
+            bodyStr = bodyStr.substring(0, MAX_BODY_SIZE) + BODY_TRUNCATION_SUFFIX;
+        }
+        return prefix + timeoutPrefix + streamTooBigPrefix + bodyStr;
+    } catch (e) {
+        const reason =
+            e.code === 'ERR_BUFFER_TOO_LARGE'
+                ? `Decoded body is over ${MAX_REWRITE_DECODED_BYTES / 1024 / 1024}mb, not shown`
+                : `Error(${e.message})`;
+        return `${prefix}${timeoutPrefix}${streamTooBigPrefix}[Checkout-Proxy]${reason}...`;
+    }
+}
 
 // `prefix` is put in front of whatever is stored. `initialChunks` are bytes of this body that were
 // already read from `stream` (a body rewrite that gave up), collected before any further data.
@@ -654,45 +831,26 @@ const collectBodyFromStream = (stream, headers, logId, bodyType, shouldLog, { pr
         if (stored) return;
         stored = true;
         cleanup();
-        const streamTooBigPrefix = streamTooBig ? RAW_STREAM_TOO_BIG_PREFIX : '';
-        const timeoutPrefix = timedOut ? COLLECT_TIMEOUT_PREFIX : '';
-        try {
-            const buffer = Buffer.concat(chunks);
-            // Release chunk references early
-            chunks.length = 0;
-            let bodyStr;
-            let decompressedResult;
-            if (isCompressed && buffer.length > 0) {
-                decompressedResult = decompressBuffer(buffer, contentEncoding.toLowerCase());
-                if (!decompressedResult.decomp) {
-                    store(`${timeoutPrefix}[Checkout-Proxy]Unsupported compression(${contentEncoding})...`);
-                    return;
-                }
-            } else {
-                decompressedResult = { decomp: buffer };
-            }
-            bodyStr = decodeBufferToString(decompressedResult, charset);
-            // Re-decode based on HTML meta charset when Content-Type didn't specify one
-            if (!charset && contentType) {
-                const mimeType = contentType.split(';')[0].trim().toLowerCase();
-                if (mimeType === 'text/html' || mimeType === 'application/xhtml+xml') {
-                    const metaCharset = parseMetaCharset(bodyStr);
-                    if (metaCharset && !isUtf8Charset(metaCharset) && isSupportedCharset(metaCharset)) {
-                        bodyStr = decodeBufferToString(decompressedResult, metaCharset);
-                    }
-                }
-            }
-            if (bodyStr.length > MAX_BODY_SIZE) {
-                bodyStr = bodyStr.substring(0, MAX_BODY_SIZE) + BODY_TRUNCATION_SUFFIX;
-            }
-            store(timeoutPrefix + streamTooBigPrefix + bodyStr);
-        } catch (e) {
-            const reason =
-                e.code === 'ERR_BUFFER_TOO_LARGE'
-                    ? `Decoded body is over ${MAX_REWRITE_DECODED_BYTES / 1024 / 1024}mb, not shown`
-                    : `Error(${e.message})`;
-            store(`${timeoutPrefix}${streamTooBigPrefix}[Checkout-Proxy]${reason}...`);
-        }
+        const buffer = Buffer.concat(chunks);
+        // Release chunk references early; actual decompression/charset decoding is deferred until viewed
+        chunks.length = 0;
+        storeBodyPayload(
+            logId,
+            bodyType,
+            {
+                __lazyBody: true,
+                buffer,
+                byteLength: buffer.byteLength,
+                isCompressed: Boolean(isCompressed),
+                contentEncoding: contentEncoding ? contentEncoding.toLowerCase() : '',
+                contentType: contentType || '',
+                charset: charset || null,
+                prefix,
+                streamTooBig,
+                timedOut: Boolean(timedOut)
+            },
+            shouldLog
+        );
     };
 
     const onData = (chunk) => {
@@ -828,7 +986,13 @@ const failRewrite = (clientRes, upstream, err, logPrefix) => {
 };
 
 const storeFinalBody = (logId, type, text, shouldLog) => {
+    if (!shouldLog || !bodyStorageCallback || !logId) return;
     const body = text.length > MAX_BODY_SIZE ? text.substring(0, MAX_BODY_SIZE) + BODY_TRUNCATION_SUFFIX : text;
+    if (bodyStorageLazyMode && body.length > 4096) {
+        const utf8Buf = Buffer.from(body, 'utf8');
+        bodyStorageCallback(logId, type, { __lazyUtf8: true, buffer: utf8Buf, byteLength: utf8Buf.byteLength });
+        return;
+    }
     storeBodyData(logId, type, body, shouldLog);
 };
 
@@ -901,12 +1065,14 @@ const sendPrefetchedRequest = async ({
     logPrefix,
     onPipelineDone
 }) => {
+    if (clientRes.destroyed || clientRes.writableEnded) return;
     const originalHeaders = clientReq.headers;
     options.headers = options.headers || {};
     if (prefetched.unread || prefetched.overflow) {
         const reason = chain.attempted ? prefetched.reason : null;
         storeForwardedBody(clientReq, originalHeaders, prefetched.chunks, logId, 'reqBody', shouldLog, reason);
         if (prefetched.overflow) restoreEncodingHeaders(options.headers, originalHeaders);
+        if (clientRes.destroyed || clientRes.writableEnded) return;
         const proxyReq = startProxyRequest();
         prefetched.chunks.forEach((chunk) => proxyReq.write(chunk));
         pipeline(clientReq, proxyReq, onPipelineDone);
@@ -949,6 +1115,10 @@ const sendPrefetchedResponse = async ({
     shouldLog,
     logPrefix
 }) => {
+    if (clientRes.destroyed || clientRes.writableEnded) {
+        safeDestroy(proxyRes, null, logPrefix);
+        return;
+    }
     const originalHeaders = proxyRes.headers;
     if (prefetched.unread || prefetched.overflow) {
         if (prefetched.unread && !chain.attempted) {
@@ -959,6 +1129,10 @@ const sendPrefetchedResponse = async ({
             storeTrailersOnEnd(proxyRes, logId, shouldLog);
         }
         if (prefetched.overflow) restoreEncodingHeaders(headers, originalHeaders);
+        if (clientRes.destroyed || clientRes.writableEnded) {
+            safeDestroy(proxyRes, null, logPrefix);
+            return;
+        }
         if (!writeRewrittenHead(clientRes, proxyRes, code, headers, logPrefix)) return;
         prefetched.chunks.forEach((chunk) => clientRes.write(chunk));
         pipeResponseAndMaybeAddTrailers(proxyRes, clientRes, logPrefix, logError);
@@ -977,7 +1151,10 @@ const sendPrefetchedResponse = async ({
         storeFinalBody(logId, 'resBody', settled.text, shouldLog);
         updateConsoleLogEntry(logId, { resHeaders: headers }, shouldLog);
     }
-    if (clientRes.destroyed || clientRes.writableEnded) return;
+    if (clientRes.destroyed || clientRes.writableEnded) {
+        safeDestroy(proxyRes, null, logPrefix);
+        return;
+    }
     if (!writeRewrittenHead(clientRes, proxyRes, code, headers, logPrefix)) return;
     const trailers = proxyRes.trailers;
     if (trailers && Object.keys(trailers).length > 0) {
@@ -1015,7 +1192,7 @@ const sendRewrittenRequest = async ({
         }
         return;
     }
-    if (clientRes.destroyed) return;
+    if (clientRes.destroyed || clientRes.writableEnded) return;
     const { chunks, overflow } = collected;
     if (overflow) {
         storeForwardedBody(clientReq, clientReq.headers, chunks, logId, 'reqBody', shouldLog, overflowReason(overflow));
@@ -1086,7 +1263,10 @@ const sendRewrittenResponse = async ({ proxyRes, clientRes, plan, code, headers 
         }
         return;
     }
-    if (clientRes.destroyed || clientRes.writableEnded) return;
+    if (clientRes.destroyed || clientRes.writableEnded) {
+        safeDestroy(proxyRes, null, logPrefix);
+        return;
+    }
     const { chunks, overflow } = collected;
     if (overflow) {
         storeForwardedBody(proxyRes, proxyRes.headers, chunks, logId, 'resBody', shouldLog, overflowReason(overflow));
@@ -1121,7 +1301,10 @@ const sendRewrittenResponse = async ({ proxyRes, clientRes, plan, code, headers 
         storeFinalBody(logId, 'resBody', finalText, shouldLog);
         updateConsoleLogEntry(logId, { resHeaders: headers }, shouldLog);
     }
-    if (clientRes.destroyed || clientRes.writableEnded) return;
+    if (clientRes.destroyed || clientRes.writableEnded) {
+        safeDestroy(proxyRes, null, logPrefix);
+        return;
+    }
     if (!writeRewrittenHead(clientRes, proxyRes, code, headers, logPrefix)) return;
     const trailers = proxyRes.trailers;
     if (trailers && Object.keys(trailers).length > 0) {
@@ -1135,24 +1318,91 @@ const sendRewrittenResponse = async ({ proxyRes, clientRes, plan, code, headers 
     clientRes.end(body);
 };
 
+const formatHostHeader = (hostname, port, isHttps) => {
+    const isDefaultPort = String(port) === (isHttps ? '443' : '80');
+    const hostPart = hostname && net.isIPv6(hostname) ? `[${hostname}]` : hostname;
+    return `${hostPart}${isDefaultPort ? '' : `:${port}`}`;
+};
+
+const parseConnectTarget = (rawTarget) => {
+    if (!rawTarget || typeof rawTarget !== 'string' || rawTarget.startsWith('/') || rawTarget.includes('://')) {
+        return null;
+    }
+    try {
+        // https:// so that an explicit :80 is kept (an http:// URL drops it as the default port).
+        const url = new URL(`https://${formatUrl(rawTarget)}`);
+        if (!url.hostname || url.pathname !== '/' || url.search || url.hash || url.username || url.password) {
+            return null;
+        }
+        return {
+            hostname: url.hostname.replace(/^\[|\]$/g, ''),
+            port: url.port || '443'
+        };
+    } catch {
+        return null;
+    }
+};
+
+const parseHostHeader = (hostHeader, socket) => {
+    const raw = typeof hostHeader === 'string' ? hostHeader.trim() : '';
+    if (raw) {
+        if (raw.startsWith('[')) {
+            const bracketEnd = raw.indexOf(']');
+            if (bracketEnd <= 1) return null;
+            const rest = raw.slice(bracketEnd + 1);
+            if (rest && !/^:\d+$/.test(rest)) return null;
+            return {
+                host: raw.slice(1, bracketEnd),
+                port: rest ? rest.slice(1) : undefined
+            };
+        }
+        const colonIdx = raw.indexOf(':');
+        if (colonIdx === -1) return { host: raw, port: undefined };
+        const host = raw.slice(0, colonIdx);
+        const port = raw.slice(colonIdx + 1);
+        if (!host || (port && !/^\d+$/.test(port))) return null;
+        return { host, port: port || undefined };
+    }
+    const fallbackHost = socket?.mitmAuthority?.hostname || (socket?.servername ? socket.servername.replace(/^\[|\]$/g, '') : '');
+    if (fallbackHost) {
+        return { host: fallbackHost, port: socket?.mitmAuthority?.port };
+    }
+    return null;
+};
+
 // Where an Upgrade (WebSocket) handshake goes. Only the rule's target, keepHostHeader and upstream proxy
 // apply; hack functions, bypassCors and addAgentHeader do not.
-const upgradeRoute = (profile, fixedRules, host, port, secure) => {
+const upgradeRoute = (profile, compiledRouting, host, port, secure) => {
     const defaultPort = secure ? '443' : '80';
-    const mapping = fixedRules[`${host}:${port || defaultPort}`] || getWildcardRule(fixedRules, host, port || defaultPort);
-    const urlFactor = getUrlFactor(mapping?.target);
-    const usingProxy = !mapping && !!profile && inHostUsingProxy(profile, host) && !inHostBypassProxy(profile, host);
+    const matched = compiledRouting
+        ? secure
+            ? compiledRouting.matchHttpsRule(host, port || defaultPort)
+            : compiledRouting.matchHttpRule(host, port || defaultPort)
+        : null;
+    const mapping = matched
+        ? matched.rule
+        : (() => {
+              const fixedRules = secure ? gethttpsFixedRule(profile) : gethttpFixedRule(profile);
+              return fixedRules[`${host}:${port || defaultPort}`] || getWildcardRule(fixedRules, host, port || defaultPort);
+          })();
+    const urlFactor = matched ? matched.urlFactor : getUrlFactor(mapping?.target);
+    const usingProxy =
+        !mapping &&
+        !!profile &&
+        (compiledRouting
+            ? compiledRouting.isUsingProxy(host)
+            : inHostUsingProxy(profile, host) && !inHostBypassProxy(profile, host));
     const protocol = (secure ? urlFactor?.protocol !== 'http' : urlFactor?.protocol === 'https') ? 'https' : 'http';
     const hostname = urlFactor?.host || host;
     const targetPort = urlFactor?.port || port || (protocol === 'https' ? '443' : '80');
-    const isDefaultPort = targetPort === (protocol === 'https' ? '443' : '80');
     return {
         hasRule: !!mapping || usingProxy,
         protocol,
         hostname,
         port: targetPort,
         proxyUrl: mapping ? mapping.customizedProxy : usingProxy ? profile.proxy?.proxyUrl : undefined,
-        host: mapping && !mapping.keepHostHeader && urlFactor ? `${hostname}${isDefaultPort ? '' : `:${targetPort}`}` : null
+        host:
+            mapping && !mapping.keepHostHeader && urlFactor ? formatHostHeader(hostname, targetPort, protocol === 'https') : null
     };
 };
 
@@ -1193,7 +1443,8 @@ const relayUpgrade = ({ clientReq, clientSocket, head, path, route, profile, log
     const headers = { ...clientReq.headers };
     stripHopByHopHeaders(headers, { preserve: ['connection', 'upgrade'] });
     if (route.host) headers[findHeaderWithIgnoreCase(headers, 'host') ?? 'host'] = route.host;
-    const agent = route.proxyUrl ? getProxyAgent(route.protocol, route.proxyUrl) : undefined;
+    const proxyAgent = route.proxyUrl ? getProxyAgent(route.protocol, route.proxyUrl) : undefined;
+    const agent = proxyAgent ?? getDirectAgent(route.protocol);
     const recording = profile?.fromGlobal?.recording && route.hasRule;
     const isWebSocket = /websocket/i.test(headers[findHeaderWithIgnoreCase(headers, 'upgrade')] || '');
     const label = isWebSocket ? (route.protocol === 'https' ? 'wss' : 'ws') : route.protocol;
@@ -1204,7 +1455,7 @@ const relayUpgrade = ({ clientReq, clientSocket, head, path, route, profile, log
             port: route.port,
             path,
             headers,
-            proxyUrl: agent ? route.proxyUrl : USE_NO_AGENT[0]
+            proxyUrl: proxyAgent ? route.proxyUrl : USE_NO_AGENT[0]
         },
         label,
         recording
@@ -1264,8 +1515,10 @@ const relayUpgrade = ({ clientReq, clientSocket, head, path, route, profile, log
             safeDestroy(clientSocket, err, logPrefix);
         });
         if (clientSocket.destroyed) return cleanup();
-        // A socket after a protocol switch may stay idle for a long time.
+        // A socket after a protocol switch may stay idle for a long time (clear outer TLS and any inner proxy/SOCKS timer).
         upSocket.setTimeout(0);
+        upSocket._parentSocksSocket?.setTimeout?.(0);
+        upSocket._parent?.setTimeout?.(0);
         clientSocket.setTimeout(0);
         upSocket.on('error', (err) => {
             if (!IGNORED_ERROR_CODE[err?.code]) logError(`${logPrefix} upstream socket error:`, err);
@@ -1315,6 +1568,9 @@ const absoluteRequestUrl = (req) =>
 
 export const getStartServers = (errorStateCallback, serverErrorCallback) => {
     clearCertCache();
+    // Kick off background RSA-4096 leaf keypair generation on libuv's threadpool without blocking
+    // getStartServers(). If the first HTTPS request arrives before completion, startTlsMitm awaits it.
+    ensureSharedLeafKeys().catch((err) => logError('Background leaf key generation failed:', err));
     const { generateServerCertificate } = getGenerateServerCertificate();
     const getSecureContext = getSNICallback(generateServerCertificate);
     errorStateHandler = errorStateCallback;
@@ -1328,6 +1584,7 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
             clearDnsCache();
             const httpPort = appPort[0];
             const profile = currentProfile;
+            const compiledRouting = compileProfileRouting(profile);
             const httpServer = addShutdown(
                 http.createServer({
                     requestTimeout: SERVER_REQUEST_TIMEOUT_SEC * 1000
@@ -1343,20 +1600,28 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                 { suppressCloseErrors: ['ERR_SERVER_NOT_RUNNING'] }
             );
             httpServer.on('connect', (cliReq, cliSoc, cliHead) => {
-                // https:// so that an explicit :80 is kept (an http:// URL drops it as the default port).
-                const url = new URL(`https://${formatUrl(cliReq.url)}`);
-                const port = url.port || '443';
-                const hostname = url.hostname;
+                const parsedTarget = parseConnectTarget(cliReq.url);
+                if (!parsedTarget) {
+                    logError(`[HTTP Proxy] invalid CONNECT target: ${cliReq.url}`);
+                    safeWrite(
+                        cliSoc,
+                        'HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n[Checkout-Proxy]Invalid CONNECT target.\r\n',
+                        '[HTTP Proxy]'
+                    );
+                    safeDestroy(cliSoc, null, '[HTTP Proxy]', true);
+                    return;
+                }
+                const { hostname, port } = parsedTarget;
                 logInfo(`[HTTP Proxy][${hostname}:${port}] CONNECT request received.`);
-                const httpsRule =
-                    gethttpsFixedRule(profile)[`${hostname}:${port}`] ||
-                    getWildcardRule(gethttpsFixedRule(profile), hostname, port);
-                const httpRule =
-                    gethttpFixedRule(profile)[`${hostname}:${port}`] ||
-                    getWildcardRule(gethttpFixedRule(profile), hostname, port);
-                const usingProxy = !!profile && inHostUsingProxy(profile, hostname) && !inHostBypassProxy(profile, hostname);
-                const hasHttpsRule = !!httpsRule || usingProxy; // for https:// and wss://
-                const hasHttpRule = !!httpRule || usingProxy; // for http:// and ws://
+                const httpsMatched = compiledRouting ? compiledRouting.matchHttpsRule(hostname, port) : null;
+                const httpMatched = compiledRouting ? compiledRouting.matchHttpRule(hostname, port) : null;
+                const usingProxy =
+                    !!profile &&
+                    (compiledRouting
+                        ? compiledRouting.isUsingProxy(hostname)
+                        : inHostUsingProxy(profile, hostname) && !inHostBypassProxy(profile, hostname));
+                const hasHttpsRule = !!httpsMatched || usingProxy; // for https:// and wss://
+                const hasHttpRule = !!httpMatched || usingProxy; // for http:// and ws://
 
                 // HTTP server sets allowHalfOpen=true on sockets by default.
                 // For CONNECT tunnels, when the browser sends FIN it means the connection is done
@@ -1364,14 +1629,27 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                 // the proxy sends FIN back immediately, preventing lingering FIN_WAIT_2 states.
                 cliSoc.allowHalfOpen = false;
 
-                const startTlsMitm = () => {
+                const startTlsMitm = async () => {
                     // MITM path: TLS-terminate directly on cliSoc and inject into httpsServer.
                     const logPrefix = `[HTTP Proxy][MITM][${hostname}:${port}]`;
                     let tlsSocket = null;
+                    let handshakeTimer = null;
+                    const clearHandshakeTimer = () => {
+                        if (handshakeTimer) {
+                            clearTimeout(handshakeTimer);
+                            handshakeTimer = null;
+                        }
+                    };
                     const cleanup = once((err) => {
+                        clearHandshakeTimer();
                         safeDestroy(tlsSocket, err, logPrefix);
                         safeDestroy(cliSoc, err, logPrefix);
                     });
+                    handshakeTimer = setTimeout(() => {
+                        cleanup(new Error(`TLS handshake timed out after ${MITM_HANDSHAKE_TIMEOUT_MS / 1000}s`));
+                    }, MITM_HANDSHAKE_TIMEOUT_MS);
+                    handshakeTimer.unref?.();
+
                     cliSoc.on('error', (err) => {
                         if (!IGNORED_ERROR_CODE[err?.code]) {
                             logError(`${logPrefix} client socket error:${JSON.stringify(err)}`);
@@ -1379,12 +1657,23 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                         cleanup(err);
                     });
                     cliSoc.on('close', () => cleanup());
+
+                    if (!secureContextCache.get(hostname) && !sharedLeafKeys) {
+                        try {
+                            await ensureSharedLeafKeys();
+                        } catch (err) {
+                            logError(`${logPrefix} background leaf key generation failed:`, err);
+                        }
+                        if (cliSoc.destroyed) return;
+                    }
+
                     const secureContext = getSecureContext(hostname, (_, ctx) => ctx);
                     tlsSocket = new tls.TLSSocket(cliSoc, {
                         isServer: true,
                         server: httpsServer,
                         secureContext
                     });
+                    tlsSocket.mitmAuthority = { hostname, port };
                     tlsSocket.on('error', (err) => {
                         if (!IGNORED_ERROR_CODE[err?.code]) {
                             logError(`${logPrefix} TLS error: ${JSON.stringify(err)}`);
@@ -1393,6 +1682,7 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                     });
                     tlsSocket.on('close', () => cleanup());
                     tlsSocket.on('secure', () => {
+                        clearHandshakeTimer();
                         httpsServer.emit('secureConnection', tlsSocket);
                     });
                 };
@@ -1425,7 +1715,6 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                         if (!IGNORED_ERROR_CODE[err?.code]) {
                             logError(`[HTTP Proxy][${hostname}:${port}] client socket error occurred:${JSON.stringify(err)}`);
                         }
-                        // Let the shared cleanup handle teardown; avoid extra destroy paths racing with pipeline().
                         cleanup(err);
                     });
                     cliSoc.on('close', () => cleanup());
@@ -1442,23 +1731,10 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                             }
                         }
 
-                        // pipeline() already manages stream teardown on error; keep teardown idempotent via cleanup().
-                        pipeline(cliSoc, svrSoc, (err) => {
-                            if (err && !IGNORED_ERROR_CODE[err.code]) {
-                                logError(
-                                    `[HTTP Proxy][${hostname}:${port}] Error piping clientSocket to serverSocket:${JSON.stringify(err)}`
-                                );
-                            }
-                            if (err) cleanup(err);
-                        });
-                        pipeline(svrSoc, cliSoc, (err) => {
-                            if (err && !IGNORED_ERROR_CODE[err.code]) {
-                                logError(
-                                    `[HTTP Proxy][${hostname}:${port}] Error piping serverSocket to clientSocket:${JSON.stringify(err)}`
-                                );
-                            }
-                            if (err) cleanup(err);
-                        });
+                        // Use pipe() instead of bidirectional pipeline(): two pipeline() calls register 11 'close'
+                        // listeners on cliSoc and trigger MaxListenersExceededWarning; cleanup() already tears down both.
+                        cliSoc.pipe(svrSoc);
+                        svrSoc.pipe(cliSoc);
                     });
 
                     svrSoc.once('timeout', () => {
@@ -1483,15 +1759,30 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                 // A host with a rule: answer first, then let the client's first bytes decide. TLS goes to the
                 // HTTPS rules; plain text (e.g. a browser's ws://) is handed to this HTTP server like a new
                 // connection, so its requests and Upgrades go through the HTTP rules.
-                const onEarlyError = (err) => safeDestroy(cliSoc, err, `[HTTP Proxy][${hostname}:${port}]`);
+                let sniffTimer = null;
+                const clearSniffTimer = () => {
+                    if (sniffTimer) {
+                        clearTimeout(sniffTimer);
+                        sniffTimer = null;
+                    }
+                };
+                const onEarlyClose = () => clearSniffTimer();
+                const onEarlyError = (err) => {
+                    clearSniffTimer();
+                    safeDestroy(cliSoc, err, `[HTTP Proxy][${hostname}:${port}]`);
+                };
                 cliSoc.on('error', onEarlyError);
+                cliSoc.once('close', onEarlyClose);
                 const handToHttpServer = () => {
-                    cliSoc.tunnelAuthority = `${hostname}:${port}`;
+                    const authorityHost = net.isIPv6(hostname) ? `[${hostname}]` : hostname;
+                    cliSoc.tunnelAuthority = `${authorityHost}:${port}`;
                     httpServer.emit('connection', cliSoc);
                     cliSoc.resume();
                 };
                 const route = (first) => {
+                    clearSniffTimer();
                     cliSoc.off('error', onEarlyError);
+                    cliSoc.off('close', onEarlyClose);
                     // Paused, so the bytes put back stay buffered until the new owner reads them.
                     cliSoc.pause();
                     cliSoc.unshift(first);
@@ -1506,8 +1797,19 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                 };
                 cliSoc.write(CONNECTION_ESTABLISHED, () => {
                     if (cliSoc.destroyed) return;
-                    if (cliHead?.length) route(cliHead);
-                    else cliSoc.once('data', route);
+                    if (cliHead?.length) {
+                        route(cliHead);
+                    } else {
+                        sniffTimer = setTimeout(() => {
+                            sniffTimer = null;
+                            cliSoc.off('data', route);
+                            cliSoc.off('error', onEarlyError);
+                            cliSoc.off('close', onEarlyClose);
+                            safeDestroy(cliSoc, null, `[HTTP Proxy][${hostname}:${port}]`);
+                        }, MITM_HANDSHAKE_TIMEOUT_MS);
+                        sniffTimer.unref?.();
+                        cliSoc.once('data', route);
+                    }
                 });
             });
             httpServer.on('request', async (clientReq, clientRes) => {
@@ -1534,16 +1836,37 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                     clientRes.end('[Checkout-Proxy]Forbidden: only http/https schemes allowed through this proxy.');
                     return;
                 }
-                const { host, port, pathname, search } = new URL(requestUrl);
+                let parsedUrl;
+                try {
+                    parsedUrl = new URL(requestUrl);
+                } catch {
+                    logError(`[HTTP Proxy] invalid request URL:${requestUrl}`);
+                    clientRes.writeHead(400, { 'Content-Type': 'text/plain' });
+                    clientRes.end('[Checkout-Proxy]Bad Request: invalid request URL.');
+                    return;
+                }
+                const { port, pathname, search } = parsedUrl;
                 const path = pathname + search;
-                let targetHost = host.split(':')[0];
+                let targetHost = parsedUrl.hostname.replace(/^\[|\]$/g, '');
+                if (!targetHost) {
+                    clientRes.writeHead(400, { 'Content-Type': 'text/plain' });
+                    clientRes.end('[Checkout-Proxy]Bad Request: missing target host.');
+                    return;
+                }
                 let targetPort = port;
                 logInfo(`[HTTP Proxy][${targetHost}:${targetPort}] request received.`);
                 let agentUrl;
-                const httpFixedRule = gethttpFixedRule(profile);
-                const originalHostPort = `${targetHost}:${targetPort || '80'}`;
-                const mapping = httpFixedRule[originalHostPort] || getWildcardRule(httpFixedRule, targetHost, targetPort || '80');
-                const urlFactor = getUrlFactor(mapping?.target);
+                const matched = compiledRouting ? compiledRouting.matchHttpRule(targetHost, targetPort || '80') : null;
+                const mapping = matched
+                    ? matched.rule
+                    : (() => {
+                          const httpFixedRule = gethttpFixedRule(profile);
+                          return (
+                              httpFixedRule[`${targetHost}:${targetPort || '80'}`] ||
+                              getWildcardRule(httpFixedRule, targetHost, targetPort || '80')
+                          );
+                      })();
+                const urlFactor = matched ? matched.urlFactor : getUrlFactor(mapping?.target);
                 //default is http
                 const isTargetHttps = urlFactor?.protocol === 'https';
                 let hasRule = false;
@@ -1555,7 +1878,11 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                         if (mapping.customizedProxy) {
                             agentUrl = mapping.customizedProxy;
                         }
-                    } else if (inHostUsingProxy(profile, targetHost) && !inHostBypassProxy(profile, targetHost)) {
+                    } else if (
+                        compiledRouting
+                            ? compiledRouting.isUsingProxy(targetHost)
+                            : inHostUsingProxy(profile, targetHost) && !inHostBypassProxy(profile, targetHost)
+                    ) {
                         hasRule = true;
                         agentUrl = profile?.proxy?.proxyUrl;
                     }
@@ -1576,8 +1903,7 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                 stripHopByHopHeaders(changeableOptions.headers, { preserve: ['te', 'transfer-encoding', 'trailer'] });
 
                 if (profile && !mapping?.keepHostHeader && urlFactor) {
-                    const isDefaultPort = isTargetHttps ? targetPort === '443' : targetPort === '80';
-                    changeableOptions.headers.host = `${targetHost}${isDefaultPort ? '' : `:${targetPort}`}`;
+                    changeableOptions.headers.host = formatHostHeader(targetHost, targetPort, isTargetHttps);
                 }
 
                 const recording = profile?.fromGlobal?.recording && hasRule;
@@ -1646,8 +1972,12 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                 if (options.proxyUrl) {
                     options.agent = getProxyAgent(options.protocol, options.proxyUrl);
                 }
+                const usingUpstreamAgent = !!options.agent;
+                if (!options.agent) {
+                    options.agent = getDirectAgent(options.protocol);
+                }
 
-                const savedProxyUrl = options.agent ? options.proxyUrl : USE_NO_AGENT[0];
+                const savedProxyUrl = usingUpstreamAgent ? options.proxyUrl : USE_NO_AGENT[0];
                 hackedOptions.proxyUrl = savedProxyUrl;
                 const consoleLogId = logRequestToConsole(hackedOptions, hackedOptions.protocol, recording, requestedAt);
                 // Set up request body collection (a rewritten body is stored once it is final)
@@ -1866,7 +2196,13 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                     return;
                 }
                 const host = url.hostname.replace(/^\[|\]$/g, '');
-                const route = upgradeRoute(profile, gethttpFixedRule(profile), host, url.port, false);
+                if (!host) {
+                    socket.end(
+                        'HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n[Checkout-Proxy]Invalid upgrade target.\r\n'
+                    );
+                    return;
+                }
+                const route = upgradeRoute(profile, compiledRouting, host, url.port, false);
                 relayUpgrade({
                     clientReq: req,
                     clientSocket: socket,
@@ -1894,23 +2230,27 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                     return;
                 }
                 const originalHost = clientReq.headers[findHeaderWithIgnoreCase(clientReq.headers, 'host')];
-                let targetHost, targetPort;
-                // IPv6-safe host:port parsing — e.g. [::1]:443
-                if (originalHost && originalHost.startsWith('[')) {
-                    const bracketEnd = originalHost.indexOf(']');
-                    targetHost = bracketEnd > 0 ? originalHost.slice(1, bracketEnd) : originalHost;
-                    targetPort =
-                        bracketEnd > 0 && originalHost[bracketEnd + 1] === ':' ? originalHost.slice(bracketEnd + 2) : undefined;
-                } else {
-                    targetHost = originalHost?.split(':')[0] || originalHost;
-                    targetPort = originalHost?.split(':')[1];
+                const parsedHost = parseHostHeader(originalHost, clientReq.socket);
+                if (!parsedHost || !parsedHost.host) {
+                    logError(`[HTTPS Proxy] missing or invalid Host header: ${originalHost}`);
+                    clientRes.writeHead(400, { 'Content-Type': 'text/plain' });
+                    clientRes.end('[Checkout-Proxy]Bad Request: missing or invalid Host header.');
+                    return;
                 }
+                let targetHost = parsedHost.host;
+                let targetPort = parsedHost.port;
                 let agentUrl;
-                const httpsFixedRule = gethttpsFixedRule(profile);
-                const originalHostPort = `${targetHost}:${targetPort || '443'}`;
-                const mapping =
-                    httpsFixedRule[originalHostPort] || getWildcardRule(httpsFixedRule, targetHost, targetPort || '443');
-                const urlFactor = getUrlFactor(mapping?.target);
+                const matched = compiledRouting ? compiledRouting.matchHttpsRule(targetHost, targetPort || '443') : null;
+                const mapping = matched
+                    ? matched.rule
+                    : (() => {
+                          const httpsFixedRule = gethttpsFixedRule(profile);
+                          return (
+                              httpsFixedRule[`${targetHost}:${targetPort || '443'}`] ||
+                              getWildcardRule(httpsFixedRule, targetHost, targetPort || '443')
+                          );
+                      })();
+                const urlFactor = matched ? matched.urlFactor : getUrlFactor(mapping?.target);
                 //default is https
                 const isTargetHttp = urlFactor?.protocol === 'http';
                 let hasRule = false;
@@ -1922,7 +2262,11 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                         if (mapping.customizedProxy) {
                             agentUrl = mapping.customizedProxy;
                         }
-                    } else if (inHostUsingProxy(profile, targetHost) && !inHostBypassProxy(profile, targetHost)) {
+                    } else if (
+                        compiledRouting
+                            ? compiledRouting.isUsingProxy(targetHost)
+                            : inHostUsingProxy(profile, targetHost) && !inHostBypassProxy(profile, targetHost)
+                    ) {
                         hasRule = true;
                         agentUrl = profile.proxy?.proxyUrl;
                     }
@@ -1944,8 +2288,7 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                 stripHopByHopHeaders(changeableOptions.headers, { preserve: ['te', 'transfer-encoding', 'trailer'] });
 
                 if (!mapping?.keepHostHeader && urlFactor) {
-                    const isDefaultPort = isTargetHttp ? targetPort === '80' : targetPort === '443';
-                    changeableOptions.headers.host = `${targetHost}${isDefaultPort ? '' : `:${targetPort}`}`;
+                    changeableOptions.headers.host = formatHostHeader(targetHost, targetPort, !isTargetHttp);
                 }
 
                 const recording = profile?.fromGlobal?.recording && hasRule;
@@ -2013,8 +2356,12 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                 if (options.proxyUrl) {
                     options.agent = getProxyAgent(options.protocol, options.proxyUrl);
                 }
+                const usingUpstreamAgent = !!options.agent;
+                if (!options.agent) {
+                    options.agent = getDirectAgent(options.protocol);
+                }
 
-                const savedProxyUrl = options.agent ? options.proxyUrl : USE_NO_AGENT[0];
+                const savedProxyUrl = usingUpstreamAgent ? options.proxyUrl : USE_NO_AGENT[0];
                 hackedOptions.proxyUrl = savedProxyUrl;
                 const consoleLogId = logRequestToConsole(hackedOptions, hackedOptions.protocol, recording, requestedAt);
                 // Set up request body collection (a rewritten body is stored once it is final)
@@ -2221,12 +2568,15 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
             });
             httpsServer.on('upgrade', (req, socket, head) => {
                 logInfo(`[HTTPS Proxy][${req.url}] upgrade request received.`);
-                const hostHeader = req.headers[findHeaderWithIgnoreCase(req.headers, 'host')] || '';
-                // IPv6-safe host:port parsing — e.g. [::1]:443
-                const bracketEnd = hostHeader.startsWith('[') ? hostHeader.indexOf(']') : -1;
-                const host = bracketEnd > 0 ? hostHeader.slice(1, bracketEnd) : hostHeader.split(':')[0];
-                const port = bracketEnd > 0 ? hostHeader.slice(bracketEnd + 2) : hostHeader.split(':')[1];
-                const route = upgradeRoute(profile, gethttpsFixedRule(profile), host, port, true);
+                const hostHeader = req.headers[findHeaderWithIgnoreCase(req.headers, 'host')];
+                const parsedHost = parseHostHeader(hostHeader, socket);
+                if (!parsedHost || !parsedHost.host) {
+                    socket.end(
+                        'HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n[Checkout-Proxy]Missing or invalid Host header.\r\n'
+                    );
+                    return;
+                }
+                const route = upgradeRoute(profile, compiledRouting, parsedHost.host, parsedHost.port, true);
                 relayUpgrade({
                     clientReq: req,
                     clientSocket: socket,

@@ -19,6 +19,7 @@ export const DOWNLOAD_LINK = `${REPO_LINK}/browse/dist/latest`;
 export const LATEST_JSON_URL = `${REPO_LINK}/raw/dist/latest.json`;
 export const BITBUCKET_TOKEN = '';
 export const CONSOLE_ROW_SIZE = 1000;
+export const MAX_BODY_STORAGE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB global byte budget for recorded request/response bodies
 export const HEADER_CHECKOUT_PROXY_USE_AGENT = 'checkout-proxy-use-agent';
 export const DEFAULT_GRACEFUL_TIMEOUT_MS = 100;
 export const MAX_HEADER_SIZE = 32 * 1024;

@@ -6,6 +6,7 @@ import {
     getRootCAString,
     getStartServers,
     loadRootCA,
+    resolveStoredBody,
     setConsoleLogCallback,
     setBodyStorageCallback,
     setEvidenceHack,
@@ -17,6 +18,7 @@ import {
     checkConfig,
     checkGlobalSettings,
     checkProfile,
+    compileProfileRouting,
     createHackFunction,
     getAiGuiSettings,
     getMcpServerSettings,
@@ -32,6 +34,7 @@ import {
     resolveProfileIndex
 } from '../util/sharedUtil.js';
 import { createSerialQueue } from './proxy-op-queue.js';
+import { createBodyStorage } from './body-storage.js';
 import {
     activateTool,
     CERT_COMMON_NAME,
@@ -149,7 +152,7 @@ let firstRun = true;
 let startedProfileName = null;
 let copiedRule = null;
 let consoleLogBuffer = new Map();
-let bodyStorage = new Map(); // Separate storage for request/response bodies
+const bodyStorage = createBodyStorage(); // Separate 2GB-bounded storage for request/response bodies
 
 // MCP (Model Context Protocol) server: lets AI clients control proxy profiles.
 // Lives for the whole app session, independent of which proxy profile is running.
@@ -207,18 +210,15 @@ setConsoleLogCallback((logEntry) => {
     }
 });
 
-// Set up body storage callback to store request/response bodies separately
-setBodyStorageCallback((entryId, type, body) => {
-    if (typeof entryId === 'undefined' || entryId === null) return;
-    if (!consoleLogBuffer.has(entryId)) return;
-
-    let entryBodies = bodyStorage.get(entryId);
-    if (!entryBodies) {
-        entryBodies = {};
-        bodyStorage.set(entryId, entryBodies);
-    }
-    entryBodies[type] = body;
-});
+// Set up body storage callback to store request/response bodies separately (lazy Buffer mode)
+setBodyStorageCallback(
+    (entryId, type, body) => {
+        if (typeof entryId === 'undefined' || entryId === null) return;
+        if (!consoleLogBuffer.has(entryId)) return;
+        bodyStorage.set(entryId, type, body);
+    },
+    { lazy: true }
+);
 
 const afterStopServer = () => {
     const oldIndex = activeProfileIndex;
@@ -577,6 +577,8 @@ const clearSession = async () => {
     await stopServers();
     afterStopServer();
     clearCertCache();
+    consoleLogBuffer.clear();
+    bodyStorage.clear();
     // Shut down the AI Desktop service and close its window before wiping its session.
     stopCloudCli();
     cloudcliConfig = { command: null, port: null };
@@ -896,7 +898,8 @@ const replacePlaceholdersForRules =
         let newRuleValue = ruleValue;
         // replace placeholders in rule key and rule value
         newRuleKey = replaceForStringOrArray(placeHolders, newRuleKey);
-        newRuleKey = newRuleKey.includes(':') ? newRuleKey : `${newRuleKey}:${defaultPort}`;
+        const hasPort = newRuleKey.startsWith('[') ? newRuleKey.includes(']:') : newRuleKey.includes(':');
+        newRuleKey = hasPort ? newRuleKey : `${newRuleKey}:${defaultPort}`;
         newRuleValue = Object.entries(newRuleValue || {}).reduce((ruleItemAcc, [key, value]) => {
             ruleItemAcc[key] = replaceForStringOrArray(placeHolders, value);
             return ruleItemAcc;
@@ -995,6 +998,7 @@ function prepareProfile(config, profileIndex, toBeDecided, reusableHackFunctions
     });
 
     profile.fromGlobal = { ...config.globalSettings?.others };
+    compileProfileRouting(profile);
     return profile;
 }
 
@@ -2364,12 +2368,12 @@ ipcMain.handle('decode-url-eucjp', (event, text) => {
 
 // Clear console log buffer
 ipcMain.on('clear-console-logs', () => {
-    consoleLogBuffer = new Map();
-    bodyStorage = new Map();
+    consoleLogBuffer.clear();
+    bodyStorage.clear();
 });
 
-// Fetch body data for a specific entry
-ipcMain.handle('get-entry-body', (event, entryId) => {
+// Fetch body data for a specific entry (decompressing and decoding lazily on demand)
+ipcMain.handle('get-entry-body', async (event, entryId) => {
     if (typeof entryId === 'undefined' || entryId === null) {
         return { reqBody: null, resBody: null };
     }
@@ -2380,9 +2384,11 @@ ipcMain.handle('get-entry-body', (event, entryId) => {
         return { reqBody: null, resBody: null };
     }
 
+    const [reqBody, resBody] = await Promise.all([resolveStoredBody(bodies.reqBody), resolveStoredBody(bodies.resBody)]);
+
     return {
-        reqBody: bodies.reqBody,
-        resBody: bodies.resBody
+        reqBody,
+        resBody
     };
 });
 

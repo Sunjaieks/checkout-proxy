@@ -43,12 +43,7 @@ export const lookupCached = (hostname, options, callback) => {
         if (all) return callback(null, addresses.map(copyAddress));
         callback(null, addresses[0].address, addresses[0].family);
     };
-    const key = JSON.stringify([
-        hostname.toLowerCase(),
-        lookupOptions.family ?? 0,
-        lookupOptions.hints ?? 0,
-        lookupOptions.order ?? lookupOptions.verbatim ?? null
-    ]);
+    const key = `${hostname.toLowerCase()}\0${lookupOptions.family ?? 0}\0${lookupOptions.hints ?? 0}\0${lookupOptions.order ?? lookupOptions.verbatim ?? ''}`;
     const now = Date.now();
     const cached = answers.get(key);
     if (cached && cached.expiresAt > now) {

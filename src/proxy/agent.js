@@ -95,14 +95,30 @@ async function socksConnect({
     destPort,
     timeout,
     lookup,
-    socketOptions
+    socketOptions,
+    onCancelRegister
 }) {
     const { type, shouldLookup } = parseSocksProtocol(proxyProtocol);
+    let cancelled = false;
+    let socksClient = null;
+    onCancelRegister?.(() => {
+        cancelled = true;
+        if (socksClient) {
+            try {
+                socksClient.closeSocket('SOCKS connection cancelled');
+            } catch {
+                safeDestroy(socksClient.socket, null, '[SocksAgent]', true);
+            }
+        }
+    });
 
     // Client-side DNS resolution when required by the protocol variant.
     let host = destHost;
     if (shouldLookup && host && net.isIP(host) === 0) {
         host = await dnsLookupAsync(host, lookup);
+        if (cancelled) {
+            throw new Error('SOCKS connection cancelled');
+        }
     }
 
     const proxy = {
@@ -128,7 +144,31 @@ async function socksConnect({
         socksOpts.timeout = timeout;
     }
 
-    const { socket } = await SocksClient.createConnection(socksOpts);
+    if (cancelled) {
+        throw new Error('SOCKS connection cancelled');
+    }
+
+    const { socket } = await new Promise((resolve, reject) => {
+        try {
+            socksClient = new SocksClient(socksOpts);
+            socksClient.once('established', (info) => {
+                socksClient.removeAllListeners();
+                resolve(info);
+            });
+            socksClient.once('error', (err) => {
+                socksClient.removeAllListeners();
+                reject(err);
+            });
+            socksClient.connect();
+        } catch (err) {
+            reject(err);
+        }
+    });
+
+    if (cancelled) {
+        safeDestroy(socket, null, '[SocksAgent]', true);
+        throw new Error('SOCKS connection cancelled');
+    }
 
     // Mirror the timeout behaviour from socks-proxy-agent:
     // keep the timeout on the connected socket so idle connections are reaped.
@@ -150,6 +190,8 @@ export class CustomMixedAgent extends http.Agent {
     proxyProtocol;
     socketOptions;
     proxyUrl;
+    _pendingCancels = new Set();
+    _destroyed = false;
 
     constructor(protocol, proxy, opts) {
         super(opts);
@@ -163,6 +205,17 @@ export class CustomMixedAgent extends http.Agent {
         this.proxyProtocol = proxy.protocol;
         this.proxyUrl = proxy.href;
         this.socketOptions = opts?.socketOptions ?? null;
+    }
+
+    destroy(err) {
+        this._destroyed = true;
+        for (const cancel of this._pendingCancels) {
+            try {
+                cancel();
+            } catch {}
+        }
+        this._pendingCancels.clear();
+        return super.destroy(err);
     }
 
     isSecureEndpoint() {
@@ -215,9 +268,26 @@ export class CustomMixedAgent extends http.Agent {
     }
 
     createSocket(req, options, cb) {
+        if (this._destroyed || req.destroyed) {
+            cb(new Error('Agent or request already destroyed'));
+            return;
+        }
+        let cancelInFlight = null;
+        const cancelWrapper = () => cancelInFlight?.();
+        this._pendingCancels.add(cancelWrapper);
+        const onReqClose = () => {
+            this._pendingCancels.delete(cancelWrapper);
+            cancelWrapper();
+        };
+        req.once('close', onReqClose);
+
         const connectOpts = {
             ...options,
-            secureEndpoint: this.isSecureEndpoint()
+            secureEndpoint: this.isSecureEndpoint(),
+            onCancelRegister: (fn) => {
+                cancelInFlight = fn;
+                if (this._destroyed || req.destroyed) fn();
+            }
         };
         const name = this.getName(connectOpts);
         const fakeSocket = this.incrementSockets(name);
@@ -225,11 +295,20 @@ export class CustomMixedAgent extends http.Agent {
             .then(() => this.connect(req, connectOpts))
             .then(
                 (socket) => {
+                    req.removeListener('close', onReqClose);
+                    this._pendingCancels.delete(cancelWrapper);
                     this.decrementSockets(name, fakeSocket);
+                    if (this._destroyed || req.destroyed) {
+                        safeDestroy(socket?._parentSocksSocket, null, '[SocksAgent]', true);
+                        safeDestroy(socket, null, '[SocksAgent]', true);
+                        return;
+                    }
                     this[INTERNAL].currentSocket = socket;
                     super.createSocket(req, options, cb);
                 },
                 (err) => {
+                    req.removeListener('close', onReqClose);
+                    this._pendingCancels.delete(cancelWrapper);
                     this.decrementSockets(name, fakeSocket);
                     cb(err);
                 }
@@ -270,7 +349,8 @@ export class CustomMixedAgent extends http.Agent {
                 destPort: opts.port || 80,
                 timeout: opts.timeout,
                 lookup: opts.lookup,
-                socketOptions: this.socketOptions
+                socketOptions: this.socketOptions,
+                onCancelRegister: opts.onCancelRegister
             });
             req.emit('proxy', { proxy: this.proxyUrl, socket });
             return socket;
@@ -290,18 +370,23 @@ export class CustomMixedAgent extends http.Agent {
             destPort: opts.port || 443,
             timeout: opts.timeout,
             lookup: opts.lookup,
-            socketOptions: this.socketOptions
+            socketOptions: this.socketOptions,
+            onCancelRegister: opts.onCancelRegister
         });
         req.emit('proxy', { proxy: this.proxyUrl, socket: socksSocket });
         const copiedOpts = setServernameFromNonIpHost(opts);
-        ['host', 'path', 'port'].forEach((key) => void delete copiedOpts[key]);
+        ['host', 'path', 'port', 'onCancelRegister'].forEach((key) => void delete copiedOpts[key]);
         const tlsSocket = tls.connect({ ...copiedOpts, socket: socksSocket });
-        tlsSocket.once('error', (error) => {
+        // Expose underlying SOCKS socket so protocol upgrades (wss://) can clear its idle timeout,
+        // and avoid capturing `req` in a persistent listener on a pooled keep-alive TLSSocket.
+        tlsSocket._parentSocksSocket = socksSocket;
+        tlsSocket.on('error', (error) => {
             logError('[socks-agent-error]', error.message);
-            safeDestroy(socksSocket);
-            safeDestroy(tlsSocket);
-            safeDestroy(req);
+            safeDestroy(socksSocket, null, '[SocksAgent]', true);
+            safeDestroy(tlsSocket, null, '[SocksAgent]', true);
         });
+        tlsSocket.once('close', () => safeDestroy(socksSocket, null, '[SocksAgent]', true));
+        socksSocket.once('close', () => safeDestroy(tlsSocket, null, '[SocksAgent]', true));
         return tlsSocket;
     }
 }
@@ -411,6 +496,9 @@ export class CustomHttpProxyAgent extends http.Agent {
  */
 export class CustomHttpsProxyAgent extends HttpsAgent {
     proxyConnectionOptions;
+    _pendingTunnelSockets = new Set();
+    _captureNextTunnelSocket = null;
+    _destroyed = false;
 
     constructor(options) {
         super(options);
@@ -433,6 +521,52 @@ export class CustomHttpsProxyAgent extends HttpsAgent {
         }
     }
 
+    destroy(err) {
+        this._destroyed = true;
+        for (const s of this._pendingTunnelSockets) {
+            safeDestroy(s, null, '[CustomHttpsProxyAgent]', true);
+        }
+        this._pendingTunnelSockets.clear();
+        return super.destroy(err);
+    }
+
+    createSocket(req, options, cb) {
+        if (this._destroyed || req.destroyed) {
+            cb(new Error('Agent or request already destroyed'));
+            return;
+        }
+        let pendingProxySocket = null;
+        let tunnelSettled = false;
+        const onReqClose = () => {
+            if (!tunnelSettled && pendingProxySocket && !pendingProxySocket.destroyed) {
+                safeDestroy(pendingProxySocket, null, '[CustomHttpsProxyAgent]', true);
+            }
+        };
+        req.once('close', onReqClose);
+
+        const prevCapture = this._captureNextTunnelSocket;
+        this._captureNextTunnelSocket = (sock) => {
+            pendingProxySocket = sock;
+        };
+        try {
+            super.createSocket(req, options, (err, tlsOrRawSocket) => {
+                tunnelSettled = true;
+                req.removeListener('close', onReqClose);
+                if (pendingProxySocket) {
+                    this._pendingTunnelSockets.delete(pendingProxySocket);
+                }
+                if (!err && tlsOrRawSocket && (this._destroyed || req.destroyed)) {
+                    safeDestroy(tlsOrRawSocket, null, '[CustomHttpsProxyAgent]', true);
+                    safeDestroy(pendingProxySocket, null, '[CustomHttpsProxyAgent]', true);
+                    return;
+                }
+                cb(err, tlsOrRawSocket);
+            });
+        } finally {
+            this._captureNextTunnelSocket = prevCapture;
+        }
+    }
+
     createConnection(...args) {
         if (this.proxyConnectionOptions) {
             const opts =
@@ -447,6 +581,16 @@ export class CustomHttpsProxyAgent extends HttpsAgent {
                 delete this.proxyConnectionOptions.lookup;
             }
         }
-        return super.createConnection(...args);
+        const socket = super.createConnection(...args);
+        if (socket) {
+            if (this._destroyed) {
+                safeDestroy(socket, null, '[CustomHttpsProxyAgent]', true);
+                return socket;
+            }
+            this._captureNextTunnelSocket?.(socket);
+            this._pendingTunnelSockets.add(socket);
+            socket.once('close', () => this._pendingTunnelSockets.delete(socket));
+        }
+        return socket;
     }
 }
