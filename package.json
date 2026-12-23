@@ -20,29 +20,31 @@
     },
     "author": "sunjaieks",
     "license": "GPL-3.0",
-    "dependencies": {
-        "@babel/generator": "^7.28.6",
-        "@babel/parser": "^7.28.3",
-        "@exodus/bytes": "^1.16.0",
-        "@vscode/sudo-prompt": "^9.3.1",
-        "electron-store": "^11.0.2",
-        "node-forge": "^1.4.1",
-        "socks": "^2.8.9"
-    },
     "devDependencies": {
         "@babel/core": "^7.28.6",
+        "@babel/generator": "^7.28.6",
+        "@babel/parser": "^7.28.3",
         "@babel/preset-env": "^7.28.6",
+        "@exodus/bytes": "^1.16.0",
+        "@vscode/sudo-prompt": "^9.3.1",
         "ace-builds": "^1.45.2",
         "babel-jest": "^30.2.0",
         "electron": "^44.13.0",
         "electron-builder": "^26.0.12",
+        "electron-store": "^11.0.2",
         "electron-vite": "^5.0.0",
         "jest": "^30.2.0",
+        "node-forge": "^1.4.1",
         "playwright": "^1.61.0",
         "prettier": "^3.3.3",
+        "socks": "^2.8.9",
         "vite": "^6.3.5"
     },
     "build": {
+        "compression": "maximum",
+        "electronLanguages": [
+            "en-US"
+        ],
         "afterPack": "./script/after-pack.js",
         "appId": "sunjaieks.checkoutproxy",
         "productName": "CheckoutProxy",
@@ -102,9 +104,13 @@
             "category": "public.app-category.developer-tools",
             "identity": null
         },
+        "dmg": {
+            "writeUpdateInfo": false
+        },
         "nsis": {
             "oneClick": false,
-            "allowToChangeInstallationDirectory": true
+            "allowToChangeInstallationDirectory": true,
+            "differentialPackage": false
         }
     },
     "engines": {

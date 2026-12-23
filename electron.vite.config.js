@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { resolve } from 'path';
-import { defineConfig, externalizeDepsPlugin } from 'electron-vite';
+import { defineConfig } from 'electron-vite';
 
 export default defineConfig(({ command, mode }) => {
     fs.rmSync('dist-electron', { recursive: true, force: true });
@@ -10,8 +10,8 @@ export default defineConfig(({ command, mode }) => {
             drop: isProduction ? [] : ['console', 'debugger']
         },
         main: {
-            plugins: [externalizeDepsPlugin()],
             build: {
+                externalizeDeps: false,
                 minify: isProduction,
                 rollupOptions: {
                     input: {

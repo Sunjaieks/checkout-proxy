@@ -39,4 +39,3 @@ jobs:
                   files: |
                       dist/*.dmg
                       dist/*.exe
-                      dist/*.blockmap

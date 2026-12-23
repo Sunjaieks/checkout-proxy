@@ -1,7 +1,8 @@
 import Store from 'electron-store';
 import { STORE_DEFAULTS } from '../constant/constant';
 
-const store = new Store.default({
+const StoreClass = Store.default ?? Store;
+const store = new StoreClass({
     name: 'checkout-proxy-store',
     defaults: STORE_DEFAULTS
 });

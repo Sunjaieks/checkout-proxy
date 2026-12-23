@@ -63,7 +63,7 @@
                         "customizedProxy": "http://{{globalStgProxyHost}}:{{globalStgToolPort}}"
                     },
                     "ff.gg.com:443": {
-                        "hackRequest": ["overwriteProxyForPath({'/aa/bb':'http://{{globalStgProxyHost}}:{{globalStgToolPort}}'})"]
+                        "hackRequest": ["overwriteRuleForPath({'/aa/bb':{proxyUrl:'http://{{globalStgProxyHost}}:{{globalStgToolPort}}'}})"]
                     }
                 },
                 "httpFixedRule": {}
