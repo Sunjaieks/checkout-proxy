@@ -22,14 +22,14 @@ export function createRootCA() {
 
     const attrs = [
         { name: 'commonName', value: 'MITM Demo Root CA' },
-        { name: 'organizationName', value: 'MITM Demo' },
+        { name: 'organizationName', value: 'MITM Demo' }
     ];
     caCert.setSubject(attrs);
     caCert.setIssuer(attrs);
     caCert.setExtensions([
         { name: 'basicConstraints', cA: true },
         { name: 'keyUsage', keyCertSign: true, cRLSign: true },
-        { name: 'subjectKeyIdentifier' },
+        { name: 'subjectKeyIdentifier' }
     ]);
     caCert.sign(caKey.privateKey, forge.md.sha256.create());
 
@@ -37,7 +37,7 @@ export function createRootCA() {
         caKey,
         caCert,
         caKeyPem: pki.privateKeyToPem(caKey.privateKey),
-        caCertPem: pki.certificateToPem(caCert),
+        caCertPem: pki.certificateToPem(caCert)
     };
 }
 
@@ -60,12 +60,12 @@ export function generateCert(hostname, caKey, caCert) {
         { name: 'basicConstraints', cA: false },
         { name: 'subjectAltName', altNames: [{ type: 2, value: hostname }] },
         { name: 'keyUsage', digitalSignature: true, keyEncipherment: true },
-        { name: 'extKeyUsage', serverAuth: true },
+        { name: 'extKeyUsage', serverAuth: true }
     ]);
     leafCert.sign(caKey.privateKey, forge.md.sha256.create());
 
     return {
         key: pki.privateKeyToPem(leafKey.privateKey),
-        cert: pki.certificateToPem(leafCert),
+        cert: pki.certificateToPem(leafCert)
     };
 }

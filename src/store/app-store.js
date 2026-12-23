@@ -61,3 +61,11 @@ export function getLastActiveProfile() {
 export function saveLastActiveProfile(index, decided) {
     store.set('lastActiveProfile', { index, decided: decided || {} });
 }
+
+export function getEvidenceMode() {
+    return store.get('evidenceMode') ?? STORE_DEFAULTS.evidenceMode;
+}
+
+export function saveEvidenceMode(enabled) {
+    store.set('evidenceMode', enabled === true);
+}

@@ -1,4 +1,10 @@
-import { MCP_DEFAULT_HOST, MCP_DEFAULT_PORT, STANDARD_LIGHTNESS, STANDARD_SATURATION } from '../constant/constant';
+import {
+    EVIDENCE_HACK_FUNCTION_NAME,
+    MCP_DEFAULT_HOST,
+    MCP_DEFAULT_PORT,
+    STANDARD_LIGHTNESS,
+    STANDARD_SATURATION
+} from '../constant/constant';
 
 export const gethostUsingProxy = (profile) => profile?.proxy?.hostUsingProxy || [];
 export const gethostBypassProxy = (profile) => profile?.proxy?.hostBypassProxy || [];
@@ -83,10 +89,7 @@ export const isConfigVersionOutdated = (currentConfig, defaultConfig) =>
     Number.isInteger(defaultConfig.configVersion) &&
     (!Number.isInteger(currentConfig?.configVersion) || currentConfig.configVersion < defaultConfig.configVersion);
 export const isPortInvalid = (config) =>
-    !config.appPort ||
-    !Array.isArray(config.appPort) ||
-    config.appPort.length < 1 ||
-    !Number.isInteger(config.appPort[0]);
+    !config.appPort || !Array.isArray(config.appPort) || config.appPort.length < 1 || !Number.isInteger(config.appPort[0]);
 export const hashStringSegment = (str) => {
     let hash = 0;
     for (let i = 0; i < str.length; i++) {
@@ -119,9 +122,30 @@ export const getReusableHackFunctions = (reusableHackFunctions) =>
         if (key?.trim() && v) acc[key] = createReusableFunction(v);
         return acc;
     }, Object.create(null));
+// A hack function whose name ends with BODY_HACK_NAME_SUFFIX may change the body: the proxy then
+// reads the whole body before running the hack chain. Any other hack function streams the body.
+export const BODY_HACK_NAME_SUFFIX = 'Body';
+export const WITH_BODY_HACK = Symbol.for('checkout-proxy.withBodyHack');
+export const hackFunctionName = (entry) => /^\s*([A-Za-z_$][\w$]*)/.exec(entry ?? '')?.[1] ?? '';
+// `when` is true, or a predicate on the original headers deciding whether this call needs the body.
+export const markWithBodyHack = (fn, when = true) => {
+    if (typeof fn !== 'function') return fn;
+    const marked = (...args) => fn(...args);
+    marked[WITH_BODY_HACK] = when;
+    return marked;
+};
+// Marks a rule's own call of the Evidence Mode toolbar, so Evidence Mode does not add it a second time.
+export const EVIDENCE_TOOLBAR_HACK = Symbol.for('checkout-proxy.evidenceToolbarHack');
 export const createHackFunction = (fEnv, functionStrings, fallback = (arg) => arg) =>
     Array.isArray(functionStrings)
-        ? functionStrings.map((f) => (f?.trim() ? new Function('return this.' + f.trim()).call(fEnv) : fallback))
+        ? functionStrings.map((f) => {
+              if (!f?.trim()) return fallback;
+              const fn = new Function('return this.' + f.trim()).call(fEnv);
+              const name = hackFunctionName(f);
+              const hack = name.endsWith(BODY_HACK_NAME_SUFFIX) ? markWithBodyHack(fn) : fn;
+              if (name === EVIDENCE_HACK_FUNCTION_NAME && typeof hack === 'function') hack[EVIDENCE_TOOLBAR_HACK] = true;
+              return hack;
+          })
         : [];
 export const createReusableFunction = (functionString) => Function.call(null, 'return ' + functionString)();
 export const checkConfig = (config) => {
@@ -191,23 +215,12 @@ export const checkAiSettings = (ai) => {
     if ('mcpPort' in ai && ai.mcpPort !== undefined && ai.mcpPort !== null && !isPortValid(ai.mcpPort)) {
         throw new Error('Invalid ai.mcpPort. Must be an integer between 1 and 65535.');
     }
-    if (
-        'guiCommand' in ai &&
-        ai.guiCommand !== undefined &&
-        ai.guiCommand !== null &&
-        typeof ai.guiCommand !== 'string'
-    ) {
+    if ('guiCommand' in ai && ai.guiCommand !== undefined && ai.guiCommand !== null && typeof ai.guiCommand !== 'string') {
         throw new Error('Invalid ai.guiCommand. Must be a string.');
     }
     // guiPort may be left empty (''/undefined/null) to mean "AI Desktop not configured".
     // When set it is the plain port (1-65535) that AI Desktop serves on / the window loads.
-    if (
-        'guiPort' in ai &&
-        ai.guiPort !== undefined &&
-        ai.guiPort !== null &&
-        ai.guiPort !== '' &&
-        !isPortValid(ai.guiPort)
-    ) {
+    if ('guiPort' in ai && ai.guiPort !== undefined && ai.guiPort !== null && ai.guiPort !== '' && !isPortValid(ai.guiPort)) {
         throw new Error('Invalid ai.guiPort. Must be an integer between 1 and 65535.');
     }
     return ai;
@@ -283,14 +296,7 @@ export const stripHopByHopHeaders = (headers, { preserve = [] } = {}) => {
     if (!headers) return;
     const preserveSet = new Set((preserve || []).map((h) => String(h).toLowerCase()));
 
-    const baseHopByHop = [
-        'connection',
-        'keep-alive',
-        'proxy-connection',
-        'proxy-authenticate',
-        'proxy-authorization',
-        'upgrade'
-    ];
+    const baseHopByHop = ['connection', 'keep-alive', 'proxy-connection', 'proxy-authenticate', 'proxy-authorization', 'upgrade'];
 
     // Remove Connection itself but also remove all header fields it nominates.
     const connectionKey = findHeaderWithIgnoreCase(headers, 'connection');
@@ -345,4 +351,22 @@ export const waitFor = (predicate, { interval = 10, timeout = 100 } = {}) => {
         };
         tick();
     });
+};
+export const profileMoveTarget = (index, step, length) =>
+    length >= 2 && Number.isInteger(index) && index >= 0 && index < length && (step === 1 || step === -1)
+        ? (index + step + length) % length
+        : -1;
+export const movedIndex = (i, from, to) => {
+    if (i === from) return to;
+    if (from < i && i <= to) return i - 1;
+    if (to <= i && i < from) return i + 1;
+    return i;
+};
+// Index of the profile named `name` that was at `index` when an operation was queued: the same
+// index while it is still there, its new index after a move, -2 (invalid) after it was removed.
+export const resolveProfileIndex = (profiles, index, name) => {
+    if (!Number.isInteger(index) || index < 0 || name === undefined) return index;
+    if (profiles?.[index]?.name === name) return index;
+    const found = (profiles ?? []).findIndex((profile) => profile?.name === name);
+    return found >= 0 ? found : -2;
 };

@@ -1,6 +1,6 @@
-import { toColorString } from '../../util/sharedUtil';
+import { movedIndex, toColorString } from '../../util/sharedUtil';
 import { generateQR } from './module/qr-code';
-import { AI_DESKTOP_HELP_HTML } from '../../constant/constant';
+import { AI_DESKTOP_HELP_HTML, EVIDENCE_HACK_FUNCTION_NAME } from '../../constant/constant';
 
 const httpPortEl = document.getElementById('httpPort');
 const activeProfileNameEl = document.getElementById('activeProfileName');
@@ -27,6 +27,8 @@ const toolsOverlayEl = document.getElementById('tools-overlay');
 const toolsPopupEl = document.getElementById('tools-popup');
 const toolsProxyStatusEl = document.getElementById('tools-proxy-status');
 const toolsToggleProxyBtn = document.getElementById('tools-toggle-proxy');
+const toolsEvidenceBtn = document.getElementById('tools-evidence-mode');
+const toolsEvidenceStatusEl = document.getElementById('tools-evidence-status');
 
 // AI Desktop failure popup elements (reuses the same .overlay as the Tools popup)
 const aiHelpOverlayEl = document.getElementById('ai-help-overlay');
@@ -206,7 +208,148 @@ function updateStatusDisplay(status) {
     statusMessageEl.style.visibility = true;
 }
 
-function renderProfiles() {
+let expandedProfileActionsEl = null;
+// Set while a move is pending: main stops the proxy, saves the new order and restarts it.
+let profileMoveInFlight = false;
+
+function collapseProfileActions() {
+    expandedProfileActionsEl?.classList.remove('expanded');
+    expandedProfileActionsEl = null;
+}
+
+function expandProfileActions(actionsEl) {
+    collapseProfileActions();
+    actionsEl.classList.add('expanded');
+    expandedProfileActionsEl = actionsEl;
+}
+
+// While a cluster is expanded, any click collapses it. A dismissing click that lands on a profile
+// row is swallowed so it does not also start that profile; the expanded icons themselves and
+// another row's "more" icon still receive their click.
+document.addEventListener(
+    'click',
+    (event) => {
+        if (!expandedProfileActionsEl) return;
+        const target = event.target instanceof Element ? event.target : null;
+        // Move icons keep their cluster open so repeated clicks keep moving the same row.
+        if (
+            target &&
+            expandedProfileActionsEl.contains(target) &&
+            target.closest('.profile-move-up-icon, .profile-move-down-icon')
+        )
+            return;
+        const actionsEl = expandedProfileActionsEl;
+        collapseProfileActions();
+        if (!target || actionsEl.contains(target) || target.closest('.profile-more-icon')) return;
+        if (target.closest('.profile-item')) {
+            event.stopPropagation();
+            event.preventDefault();
+        }
+    },
+    true
+);
+
+document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') collapseProfileActions();
+});
+
+function showProfileActionError(message) {
+    statusMessageEl.textContent = message;
+    statusMessageEl.style.color = 'red';
+}
+
+async function removeProfile(index, profileName) {
+    try {
+        if (!(await window.electronAPI.confirmRemoveProfile(profileName))) return;
+        const result = await window.electronAPI.saveEditedProfile(null, null, index, null);
+        if (!result?.success) showProfileActionError(result?.error || 'Failed to remove profile.');
+    } catch (e) {
+        showProfileActionError(`Failed to remove profile: ${e.message}`);
+    }
+}
+
+function createProfileActionIcon(kind, title, onClick) {
+    const iconEl = document.createElement('span');
+    iconEl.className = `profile-action-icon profile-${kind}-icon`;
+    if (title) iconEl.title = title;
+    iconEl.setAttribute('role', 'button');
+    iconEl.addEventListener('click', onClick);
+    return iconEl;
+}
+
+function createProfileActions(profile, index, total, expanded) {
+    const actionsEl = document.createElement('span');
+    actionsEl.className = 'profile-actions-cluster';
+    const editEl = createProfileActionIcon(
+        'edit',
+        null,
+        debounce((event) => {
+            event.preventDefault();
+            window.electronAPI.editProxyProfile(index);
+        })
+    );
+    // Not debounced: the shared debounce window would swallow the copy/delete click that follows.
+    const moreEl = createProfileActionIcon('more', null, (event) => {
+        event.preventDefault();
+        expandProfileActions(actionsEl);
+    });
+    const copyEl = createProfileActionIcon(
+        'copy',
+        'Copy profile',
+        debounce((event) => {
+            event.preventDefault();
+            window.electronAPI.editProxyProfile(index, 'copy');
+        })
+    );
+    const deleteEl = createProfileActionIcon(
+        'delete',
+        'Remove profile',
+        debounce((event) => {
+            event.preventDefault();
+            removeProfile(index, profile.name || `Profile ${index}`);
+        })
+    );
+    const moveProfile = async (event, step) => {
+        event.preventDefault();
+        const iconEl = event.currentTarget;
+        if (profileMoveInFlight || iconEl.getAttribute('aria-disabled') === 'true' || !iconEl.isConnected) return;
+        profileMoveInFlight = true;
+        try {
+            const result = await window.electronAPI.moveProfile(index, step, profile.name);
+            if (!result?.success) showProfileActionError(result?.error || 'Failed to move profile.');
+        } catch (e) {
+            showProfileActionError(`Failed to move profile: ${e.message}`);
+        } finally {
+            profileMoveInFlight = false;
+        }
+    };
+    const moveUpEl = createProfileActionIcon('move-up', index === 0 ? 'Move profile to the bottom' : 'Move profile up', (event) =>
+        moveProfile(event, -1)
+    );
+    const moveDownEl = createProfileActionIcon(
+        'move-down',
+        index === total - 1 ? 'Move profile to the top' : 'Move profile down',
+        (event) => moveProfile(event, 1)
+    );
+    if (total < 2) {
+        [moveUpEl, moveDownEl].forEach((iconEl) => {
+            iconEl.setAttribute('aria-disabled', 'true');
+            iconEl.title = 'Only one profile';
+        });
+    }
+    const slotEl = document.createElement('span');
+    slotEl.className = 'profile-action-slot';
+    slotEl.append(moreEl, copyEl, moveUpEl, moveDownEl, deleteEl);
+    actionsEl.append(editEl, slotEl);
+    if (expanded) {
+        actionsEl.classList.add('expanded');
+        expandedProfileActionsEl = actionsEl;
+    }
+    return actionsEl;
+}
+
+function renderProfiles(expandIndex = null) {
+    expandedProfileActionsEl = null;
     profilesAreaInnerEl.classList.remove('bouncy');
     if (!currentConfigData || !currentConfigData.profile) {
         profilesAreaInnerEl.innerHTML = '<p>No profiles configured.</p>';
@@ -255,16 +398,8 @@ function renderProfiles() {
             })
         );
 
-        const editEl = document.createElement('span');
-        editEl.className = 'profile-edit-icon';
-        editEl.addEventListener(
-            'click',
-            debounce((event) => {
-                event.preventDefault();
-                window.electronAPI.editProxyProfile(index);
-            })
-        );
-        profileLeftTopContainer.append(anchorEl, nameEl, editEl);
+        const profileActionsEl = createProfileActions(profile, index, array.length, index === expandIndex);
+        profileLeftTopContainer.append(anchorEl, nameEl, profileActionsEl);
         profileLeftContainer.append(profileLeftTopContainer);
 
         const rightContainer = document.createElement('div');
@@ -279,17 +414,18 @@ function renderProfiles() {
         startButton.textContent = 'Start';
 
         const onProfileClick = debounce((event) => {
-            if (event.target.closest('.profile-edit-icon') || event.target.closest('.profile-anchor-icon')) return;
             if (profile.toBeDecided?.length > 0) {
-                showPlaceholderDialog(index, profile.toBeDecided, item, event.clientX);
+                showPlaceholderDialog(index, profile.toBeDecided, item, event.clientX, profile.name);
             } else {
-                window.electronAPI.startProxyProfile(index);
+                window.electronAPI.startProxyProfile(index, undefined, profile.name);
             }
         });
         item.addEventListener('click', (event) => {
-            // Checked outside the debounce so a discarded drag does not consume the
-            // debounce window of the click that follows it.
+            // Checked outside the debounce so a discarded drag, or a click on a row icon (the
+            // "more" toggle is not debounced), does not consume the debounce window of the
+            // click that follows it.
             if (isDragRelease(event)) return;
+            if (event.target.closest('.profile-actions-cluster, .profile-anchor-icon')) return;
             onProfileClick(event);
         });
 
@@ -384,7 +520,7 @@ function updateHighlight(input, allOptions, selectedOption, keyboard, placeholde
     option?.scrollIntoView({ block: 'nearest' });
 }
 
-function showPlaceholderDialog(profileIndex, rawPlaceholders, rowEl, clickX) {
+function showPlaceholderDialog(profileIndex, rawPlaceholders, rowEl, clickX, profileName) {
     placeHolderOptionsMap = {};
     placeholderModalTabEls = [];
     placeholderModalTabFocusIndex = 0;
@@ -421,7 +557,7 @@ function showPlaceholderDialog(profileIndex, rawPlaceholders, rowEl, clickX) {
                 optionsContainer.classList.remove('visible');
                 placeHolderOptionsMap[p.name] = [input, undefined];
                 if (index === placeholders.length - 1) {
-                    submitPlaceholder(profileIndex);
+                    submitPlaceholder(profileIndex, profileName);
                 }
             });
             option.onmouseover = (event) => {
@@ -452,7 +588,7 @@ function showPlaceholderDialog(profileIndex, rawPlaceholders, rowEl, clickX) {
             if (event.key === 'Enter') {
                 event.preventDefault();
                 if (index === placeholders.length - 1) {
-                    submitPlaceholder(profileIndex);
+                    submitPlaceholder(profileIndex, profileName);
                 } else {
                     repositionAndShowOptions(p.name, optionsContainer, false);
                 }
@@ -510,15 +646,15 @@ function showPlaceholderDialog(profileIndex, rawPlaceholders, rowEl, clickX) {
     placeholderInputsEl.querySelector('input')?.focus();
 
     placeholderModalTabEls.push(placeholderOkBtn);
-    placeholderOkBtn.onclick = debounce(() => submitPlaceholder(profileIndex));
+    placeholderOkBtn.onclick = debounce(() => submitPlaceholder(profileIndex, profileName));
     placeholderOkBtn.onkeydown = debounce((event) => {
         if (event.keyCode === 13) {
-            submitPlaceholder(profileIndex);
+            submitPlaceholder(profileIndex, profileName);
         }
     });
 }
 
-function submitPlaceholder(profileIndex) {
+function submitPlaceholder(profileIndex, profileName) {
     const selectedPlaceholders = {};
     Object.entries(placeHolderOptionsMap).forEach(([placeholder, inputAndOption]) => {
         selectedPlaceholders[placeholder] = inputAndOption[0].value;
@@ -526,7 +662,7 @@ function submitPlaceholder(profileIndex) {
         inputAndOption[1] = undefined;
     });
     recentUsedMap.set(profileIndex, new Map(Object.entries(selectedPlaceholders)));
-    window.electronAPI.startProxyProfile(profileIndex, selectedPlaceholders);
+    window.electronAPI.startProxyProfile(profileIndex, selectedPlaceholders, profileName);
     hidePlaceholderDialog();
 }
 
@@ -588,14 +724,10 @@ document.addEventListener('keydown', (event) => {
             event.preventDefault();
             if (event.shiftKey) {
                 placeholderModalTabFocusIndex =
-                    placeholderModalTabFocusIndex === 0
-                        ? placeholderModalTabEls.length - 1
-                        : placeholderModalTabFocusIndex - 1;
+                    placeholderModalTabFocusIndex === 0 ? placeholderModalTabEls.length - 1 : placeholderModalTabFocusIndex - 1;
             } else {
                 placeholderModalTabFocusIndex =
-                    placeholderModalTabFocusIndex >= placeholderModalTabEls.length - 1
-                        ? 0
-                        : placeholderModalTabFocusIndex + 1;
+                    placeholderModalTabFocusIndex >= placeholderModalTabEls.length - 1 ? 0 : placeholderModalTabFocusIndex + 1;
             }
             placeholderModalTabEls[placeholderModalTabFocusIndex].focus();
         }
@@ -822,9 +954,37 @@ async function updateProxyStatus() {
     }
 }
 
+let evidenceModeEnabled = false;
+
+// Evidence Mode is offered only while the built-in hack function still exists under its
+// shipped name; a renamed or deleted function hides the tool.
+function isEvidenceHackConfigured(config) {
+    const entry = config?.reusableHackFunctions?.[EVIDENCE_HACK_FUNCTION_NAME];
+    const body = Array.isArray(entry) ? entry[1] : entry;
+    return typeof body === 'string' && body.trim() !== '';
+}
+
+function renderEvidenceStatus(enabled) {
+    evidenceModeEnabled = enabled;
+    toolsEvidenceStatusEl.textContent = `Status: ${enabled ? 'ON' : 'OFF'}`;
+    toolsEvidenceBtn.classList.toggle('on', enabled);
+}
+
+async function updateEvidenceStatus() {
+    toolsEvidenceBtn.hidden = !isEvidenceHackConfigured(currentConfigData);
+    if (toolsEvidenceBtn.hidden) return;
+    try {
+        const { enabled } = await window.electronAPI.getEvidenceMode();
+        renderEvidenceStatus(enabled === true);
+    } catch (e) {
+        toolsEvidenceStatusEl.textContent = 'Status: Unknown';
+    }
+}
+
 async function showToolsPopup() {
+    toolsEvidenceBtn.hidden = !isEvidenceHackConfigured(currentConfigData);
     toolsOverlayEl.classList.add('active');
-    await updateProxyStatus();
+    await Promise.all([updateProxyStatus(), updateEvidenceStatus()]);
 }
 
 function hideToolsPopup() {
@@ -853,6 +1013,19 @@ document.getElementById('tools-toggle-proxy').addEventListener(
         if (systemProxyStatus !== null) {
             await window.electronAPI.toggleSystemProxy(!systemProxyStatus);
             await updateProxyStatus();
+        }
+    })
+);
+
+toolsEvidenceBtn.addEventListener(
+    'click',
+    debounce(async () => {
+        const result = await window.electronAPI.setEvidenceMode(!evidenceModeEnabled);
+        if (result?.success) {
+            renderEvidenceStatus(result.enabled === true);
+        } else {
+            updateStatusDisplay({ error: result?.error || 'Failed to toggle Evidence Mode.', keepIconColor: true });
+            await updateEvidenceStatus();
         }
     })
 );
@@ -938,17 +1111,36 @@ document.getElementById('btnStopProxy').addEventListener(
 
 window.electronAPI.onConfigUpdated((config, profileColors, status) => {
     currentConfigData = config;
+    toolsEvidenceBtn.hidden = !isEvidenceHackConfigured(config);
     currentConfigColor = profileColors;
-    const history = recentUsedMap.get(status?.keepHistoryFor);
-    recentUsedMap.clear();
-    if (history !== undefined && history !== null) {
-        recentUsedMap.set(status.keepHistoryFor, history);
+    const move = status?.profileMove;
+    const isMove = Number.isInteger(move?.from) && Number.isInteger(move?.to);
+    if (isMove) {
+        const remapped = [...recentUsedMap].map(([key, value]) => [movedIndex(key, move.from, move.to), value]);
+        recentUsedMap.clear();
+        remapped.forEach(([key, value]) => recentUsedMap.set(key, value));
+    } else {
+        const history = recentUsedMap.get(status?.keepHistoryFor);
+        recentUsedMap.clear();
+        if (history !== undefined && history !== null) {
+            recentUsedMap.set(status.keepHistoryFor, history);
+        }
     }
-    renderProfiles();
+    renderProfiles(isMove ? move.to : null);
     updateStatusDisplay({
         appPort: config.appPort,
         ...status
     });
+    if (isMove) {
+        profilesAreaInnerEl.children[move.to]?.scrollIntoView({
+            block: 'nearest',
+            behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'
+        });
+        profilesAreaInnerEl
+            .querySelector('.profile-item.on')
+            ?.getAnimations({ subtree: true })
+            .forEach((animation) => animation.finish());
+    }
 });
 
 function reconcileUiWithProxyStatus(status) {

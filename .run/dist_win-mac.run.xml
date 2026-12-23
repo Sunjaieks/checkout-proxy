@@ -5,11 +5,23 @@
     <scripts>
       <script value="dist:win-mac" />
     </scripts>
-    <node-interpreter value="$USER_HOME$/.nvm/versions/node/v22.21.1/bin/node" />
-    <envs />
+    <node-interpreter value="$USER_HOME$/.nvm/versions/node/v24.21.0/bin/node" />
+    <envs>
+      <env name="NODE_TLS_REJECT_UNAUTHORIZED" value="0" />
+    </envs>
     <EXTENSION ID="com.intellij.javascript.debugger.execution.StartBrowserRunConfigurationExtension">
       <browser with-js-debugger="true" />
     </EXTENSION>
+    <method v="2" />
+  </configuration>
+  <configuration default="false" name="dist:win-mac" type="js.build_tools.npm" nameIsGenerated="true">
+    <package-json value="$PROJECT_DIR$/package.json" />
+    <command value="run" />
+    <scripts>
+      <script value="dist:win-mac" />
+    </scripts>
+    <node-interpreter value="$USER_HOME$/.nvm/versions/node/v24.24.0/bin/node" />
+    <envs />
     <method v="2" />
   </configuration>
 </component>

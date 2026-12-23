@@ -15,7 +15,6 @@ node_modules/
 
 # Some build artifacts
 dist/*
-!dist/latest/
 out/
 
 # MemPalace per-project files (issue #185)
@@ -25,6 +24,7 @@ entities.json
 # others
 reference
 
-.mcp.json
+.omo
 entities.json
 skills-lock.json
+.claude/settings.local.json

@@ -5,7 +5,7 @@
     <scripts>
       <script value="watch" />
     </scripts>
-    <node-interpreter value="$USER_HOME$/.nvm/versions/node/v22.21.1/bin/node" />
+    <node-interpreter value="$USER_HOME$/.nvm/versions/node/v24.24.0/bin/node" />
     <envs />
     <EXTENSION ID="com.intellij.javascript.debugger.execution.StartBrowserRunConfigurationExtension">
       <browser with-js-debugger="true" />

@@ -25,6 +25,7 @@ jest.mock('electron', () => ({
     }
 }));
 
+const dns = require('node:dns');
 const http = require('node:http');
 const https = require('node:https');
 const net = require('node:net');
@@ -32,6 +33,7 @@ const tls = require('node:tls');
 const assert = require('node:assert');
 const forge = require('node-forge');
 const { getStartServers, generateRootCA, loadRootCA, clearAgentCache } = require('../proxy-server.js');
+const { clearDnsCache } = require('../dns-cache.js');
 
 function listen0(server) {
     return new Promise((resolve, reject) => {
@@ -118,6 +120,8 @@ function startSocks5Server() {
                     client.pipe(upstream);
                 });
                 upstream.on('error', () => client.destroy());
+                upstream.on('close', () => client.destroy());
+                client.on('close', () => upstream.destroy());
             });
         });
         client.on('error', () => {});
@@ -141,9 +145,7 @@ describe('upstream SOCKS proxy ("customizedProxy": "socks5://...")', () => {
         httpTargetPort = await listen0(httpTarget);
 
         const leaf = generateTargetHttpsCert('socks-https-target.internal');
-        httpsTarget = https.createServer({ key: leaf.key, cert: leaf.cert }, (req, res) =>
-            res.end('https-via-socks-ok')
-        );
+        httpsTarget = https.createServer({ key: leaf.key, cert: leaf.cert }, (req, res) => res.end('https-via-socks-ok'));
         httpsTargetPort = await listen0(httpsTarget);
 
         const startServers = getStartServers(
@@ -294,5 +296,169 @@ describe('upstream SOCKS proxy ("customizedProxy": "socks5://...")', () => {
         } finally {
             await new Promise((r) => directTarget.close(r));
         }
+    });
+});
+
+describe('SOCKS proxy hostname DNS caching via lookupCached', () => {
+    let socks;
+    let httpTarget, httpTargetPort;
+    let httpsTarget, httpsTargetPort;
+    let started, httpPort;
+    let lookupSpy;
+
+    beforeAll(async () => {
+        const { key, cert, keyIdentifier } = generateRootCA();
+        loadRootCA(key, cert, keyIdentifier);
+
+        socks = await startSocks5Server();
+
+        httpTarget = http.createServer((req, res) => {
+            res.writeHead(200, { Connection: 'close' });
+            res.end('http-socks-dns-cached');
+        });
+        httpTargetPort = await listen0(httpTarget);
+
+        const leaf = generateTargetHttpsCert('socks-dns-https.internal');
+        httpsTarget = https.createServer({ key: leaf.key, cert: leaf.cert }, (req, res) => {
+            res.writeHead(200, { Connection: 'close' });
+            res.end('https-socks-dns-cached');
+        });
+        httpsTargetPort = await listen0(httpsTarget);
+
+        const startServers = getStartServers(
+            () => {},
+            () => {}
+        );
+
+        const profile = {
+            name: 'socks-dns-cache-test',
+            proxy: {
+                proxyUrl: '',
+                hostUsingProxy: [],
+                hostBypassProxy: [],
+                httpFixedRule: {
+                    'socks-dns-http.test:80': {
+                        target: `http://127.0.0.1:${httpTargetPort}`,
+                        customizedProxy: `socks5h://fake-socks-proxy.r-local.test:${socks.port}`
+                    }
+                },
+                httpsFixedRule: {
+                    'socks-dns-https.test:443': {
+                        target: `https://127.0.0.1:${httpsTargetPort}`,
+                        customizedProxy: `socks5h://fake-socks-proxy.r-local.test:${socks.port}`
+                    }
+                }
+            }
+        };
+
+        started = await startServers('127.0.0.1', [0], profile);
+        httpPort = started.startedHttpServer.address().port;
+    });
+
+    beforeEach(() => {
+        clearDnsCache();
+        const realLookup = dns.lookup;
+        lookupSpy = jest.spyOn(dns, 'lookup').mockImplementation((hostname, options, cb) => {
+            const callback = typeof options === 'function' ? options : cb;
+            const opts = typeof options === 'object' && options !== null ? options : {};
+            if (hostname === 'fake-socks-proxy.r-local.test') {
+                setImmediate(() => {
+                    if (opts.all) callback(null, [{ address: '127.0.0.1', family: 4 }]);
+                    else callback(null, '127.0.0.1', 4);
+                });
+                return;
+            }
+            return realLookup(hostname, options, cb);
+        });
+    });
+
+    afterEach(() => {
+        lookupSpy.mockRestore();
+    });
+
+    afterAll(async () => {
+        clearAgentCache();
+        httpTarget.closeAllConnections?.();
+        httpsTarget.closeAllConnections?.();
+        await new Promise((r) => httpTarget.close(r));
+        await new Promise((r) => httpsTarget.close(r));
+        await new Promise((r) => socks.server.close(r));
+        if (started?.startedHttpServer) await new Promise((r) => started.startedHttpServer.shutdown(r));
+    });
+
+    test('resolves SOCKS proxy hostname once via lookupCached across concurrent HTTP and HTTPS requests', async () => {
+        const sendHttp = () =>
+            new Promise((resolve, reject) => {
+                const req = http.request(
+                    {
+                        host: '127.0.0.1',
+                        port: httpPort,
+                        method: 'GET',
+                        path: 'http://socks-dns-http.test:80/',
+                        headers: { Host: 'socks-dns-http.test:80', Connection: 'close' }
+                    },
+                    (res) => {
+                        const chunks = [];
+                        res.on('data', (c) => chunks.push(c));
+                        res.on('end', () =>
+                            resolve({ statusCode: res.statusCode, body: Buffer.concat(chunks).toString('utf8') })
+                        );
+                    }
+                );
+                req.on('error', reject);
+                req.end();
+            });
+
+        const sendHttps = async () => {
+            const connectSocket = await new Promise((resolve, reject) => {
+                const req = http.request({
+                    host: '127.0.0.1',
+                    port: httpPort,
+                    method: 'CONNECT',
+                    path: 'socks-dns-https.test:443'
+                });
+                req.on('connect', (res, socket) => resolve(socket));
+                req.on('error', reject);
+                req.end();
+            });
+            const tlsSocket = tls.connect({
+                socket: connectSocket,
+                servername: 'socks-dns-https.test',
+                rejectUnauthorized: false
+            });
+            await new Promise((resolve, reject) => {
+                tlsSocket.once('secureConnect', resolve);
+                tlsSocket.once('error', reject);
+            });
+            return new Promise((resolve, reject) => {
+                const chunks = [];
+                tlsSocket.on('data', (c) => chunks.push(c));
+                tlsSocket.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+                tlsSocket.on('error', reject);
+                tlsSocket.write('GET / HTTP/1.1\r\nHost: socks-dns-https.test\r\nConnection: close\r\n\r\n');
+            });
+        };
+
+        const [httpWave, httpsWave] = await Promise.all([
+            Promise.all(Array.from({ length: 5 }, () => sendHttp())),
+            Promise.all(Array.from({ length: 5 }, () => sendHttps()))
+        ]);
+
+        for (const r of httpWave) {
+            assert.strictEqual(r.statusCode, 200);
+            assert.strictEqual(r.body, 'http-socks-dns-cached');
+        }
+        for (const raw of httpsWave) {
+            assert.ok(raw.includes('https-socks-dns-cached'), `Unexpected HTTPS response: ${raw}`);
+        }
+
+        // Follow-up sequential requests still hit the cache without calling dns.lookup again.
+        const followHttp = await sendHttp();
+        const followHttps = await sendHttps();
+        assert.strictEqual(followHttp.body, 'http-socks-dns-cached');
+        assert.ok(followHttps.includes('https-socks-dns-cached'));
+
+        const proxyLookups = lookupSpy.mock.calls.filter(([host]) => host === 'fake-socks-proxy.r-local.test');
+        assert.strictEqual(proxyLookups.length, 1);
     });
 });

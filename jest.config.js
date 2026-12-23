@@ -18,8 +18,8 @@ module.exports = {
     // Coverage configuration
     collectCoverageFrom: ['src/**/*.js', '!src/**/*.test.js', '!src/**/__tests__/**', '!src/**/*.spec.js'],
 
-    // Transform ignore patterns
-    transformIgnorePatterns: ['node_modules/(?!(.*\\.mjs$))'],
+    // Transform ignore patterns (@exodus/bytes ships ES modules only)
+    transformIgnorePatterns: ['node_modules/(?!(@exodus/bytes/|.*\\.mjs$))'],
 
     // Test timeout (useful for integration tests)
     testTimeout: 10000,

@@ -1,4 +1,4 @@
-import {HELP_WINDOW_NAME} from "../../constant/constant.js";
+import { HELP_WINDOW_NAME } from '../../constant/constant.js';
 
 function basicMarkdownToHtml(mdText) {
     // 1. Initialize state variables
@@ -6,25 +6,24 @@ function basicMarkdownToHtml(mdText) {
     const lines = mdText.split('\n');
     const listStack = []; // Use a stack to manage list nesting (type and indentation)
     let inCodeBlock = false; // State for whether we are currently inside a code block
-    let codeLang = '';       // Language for the current code block (e.g., 'javascript')
+    let codeLang = ''; // Language for the current code block (e.g., 'javascript')
 
     // Escape HTML special characters so raw text (e.g. `<some-url>`) is not
     // swallowed by the browser as an unknown HTML tag when inserted via innerHTML.
-    const escapeHtml = (text) => text
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
+    const escapeHtml = (text) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
     // 2. Inline parser function
     // This handles styling within a line, like bold, links, etc.
     const parseInline = (text) => {
-        return text
-            .replace(/!\[([^\]]+)\]\(([^)]+)\)/g, '<img src="$2" alt="$1">') // Images
-            .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" class="external-link">$1</a>') // Links
-            .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>') // Bold
-            .replace(/~~(.*?)~~/g, '<del>$1</del>') // Strikethrough
-            // Inline code, ensuring its content is properly escaped
-            .replace(/`([^`]+)`/g, (match, code) => `<code>${escapeHtml(code)}</code>`);
+        return (
+            text
+                .replace(/!\[([^\]]+)\]\(([^)]+)\)/g, '<img src="$2" alt="$1">') // Images
+                .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" class="external-link">$1</a>') // Links
+                .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>') // Bold
+                .replace(/~~(.*?)~~/g, '<del>$1</del>') // Strikethrough
+                // Inline code, ensuring its content is properly escaped
+                .replace(/`([^`]+)`/g, (match, code) => `<code>${escapeHtml(code)}</code>`)
+        );
     };
 
     // Slugify a heading the way GitHub does, so the `[text](#anchor)` links written in
@@ -51,7 +50,13 @@ function basicMarkdownToHtml(mdText) {
     };
 
     // Split a `| a | b |` row into trimmed cell strings.
-    const splitTableRow = (text) => text.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+    const splitTableRow = (text) =>
+        text
+            .trim()
+            .replace(/^\|/, '')
+            .replace(/\|$/, '')
+            .split('|')
+            .map((c) => c.trim());
 
     // 3. Main parsing loop, processes line by line
     for (let i = 0; i < lines.length; i++) {
@@ -118,9 +123,9 @@ function basicMarkdownToHtml(mdText) {
         // --- List Item Processing ---
         const listItemMatch = line.match(/^(\s*)(\*|-|\d+\.)\s+(.*)/);
         if (listItemMatch) {
-            const indent = listItemMatch[1].length;      // Indentation of the current line
-            const marker = listItemMatch[2];              // The list marker, e.g., '*', '-', or '1.'
-            const content = listItemMatch[3];             // The content of the list item
+            const indent = listItemMatch[1].length; // Indentation of the current line
+            const marker = listItemMatch[2]; // The list marker, e.g., '*', '-', or '1.'
+            const content = listItemMatch[3]; // The content of the list item
             const listType = isNaN(parseInt(marker, 10)) ? 'ul' : 'ol';
 
             // Current line is less indented, so we're exiting nested levels.
@@ -131,13 +136,17 @@ function basicMarkdownToHtml(mdText) {
 
             // If needed, start a new list.
             // Condition: stack is empty, current indent is deeper, or list type has changed.
-            if (listStack.length === 0 || indent > listStack[listStack.length - 1].indent || listType !== listStack[listStack.length - 1].type) {
+            if (
+                listStack.length === 0 ||
+                indent > listStack[listStack.length - 1].indent ||
+                listType !== listStack[listStack.length - 1].type
+            ) {
                 listStack.push({ type: listType, indent: indent });
 
                 if (listType === 'ol') {
                     const startNum = parseInt(marker, 10);
                     // Add a 'start' attribute only if the number is greater than 1
-                    const startAttr = (startNum > 1) ? ` start="${startNum}"` : '';
+                    const startAttr = startNum > 1 ? ` start="${startNum}"` : '';
                     html += `<ol${startAttr}>\n`;
                 } else {
                     html += '<ul>\n';
@@ -185,10 +194,10 @@ function basicMarkdownToHtml(mdText) {
 async function loadHelpContent() {
     window.electronAPI.getMarkdownContent((mdContent) => {
         const markdownContentEl = document.getElementById('markdownContent');
-        try{
+        try {
             markdownContentEl.innerHTML = basicMarkdownToHtml(mdContent);
             // Add event listeners for external links
-            document.querySelectorAll('.external-link').forEach(link => {
+            document.querySelectorAll('.external-link').forEach((link) => {
                 link.addEventListener('click', (event) => {
                     event.preventDefault();
                     const url = link.getAttribute('href');
@@ -203,7 +212,7 @@ async function loadHelpContent() {
                     window.electronAPI.openExternalLink(url);
                 });
             });
-        }catch (error){
+        } catch (error) {
             markdownContentEl.innerHTML = `<p><strong>Error loading help content:</strong> ${error.message}</p><p>Please ensure the <code>help-content.md</code> file exists in the application directory.</p>`;
             console.error('Error in help_renderer:', error);
         }
@@ -217,6 +226,3 @@ document.addEventListener('keydown', (event) => {
 });
 
 loadHelpContent();
-
-
-
