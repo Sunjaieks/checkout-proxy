@@ -47,6 +47,12 @@ const myHack = (key, val) => (requestOptions) => {
         });
     });
 
+    test('includes body usage guidance in sample request and response templates', async () => {
+        const restored = await restoreFromCompressedObject({});
+        expect(restored).toContain("body?: string}  // only passed to hack functions whose name ends with 'Body'");
+        expect(restored).toContain('leave unchanged or set to undefined to make no change to the body');
+    });
+
     test.each([
         ['function declaration', 'function myHack(a) { return (req) => req; }'],
         ['exported function declaration', 'export function myHack(a) { return (req) => req; }'],

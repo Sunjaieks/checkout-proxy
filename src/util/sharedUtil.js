@@ -360,7 +360,7 @@ export const isLocalHost = (hostname) =>
     hostname?.includes('localhost') || hostname?.includes('127.0.0.1') || hostname?.includes('::1');
 export const isConfigVersionOutdated = (currentConfig, defaultConfig) =>
     Number.isInteger(defaultConfig.configVersion) &&
-    (!Number.isInteger(currentConfig?.configVersion) || currentConfig.configVersion < defaultConfig.configVersion);
+    (!Number.isInteger(currentConfig?.configVersion) || currentConfig.configVersion !== defaultConfig.configVersion);
 export const isPortInvalid = (config) =>
     !config.appPort || !Array.isArray(config.appPort) || config.appPort.length < 1 || !Number.isInteger(config.appPort[0]);
 export const hashStringSegment = (str) => {
@@ -395,8 +395,9 @@ export const getReusableHackFunctions = (reusableHackFunctions) =>
         if (key?.trim() && v) acc[key] = createReusableFunction(v);
         return acc;
     }, Object.create(null));
-// A hack function whose name ends with BODY_HACK_NAME_SUFFIX may change the body: the proxy then
-// reads the whole body before running the hack chain. Any other hack function streams the body.
+// A hack function whose name ends with BODY_HACK_NAME_SUFFIX receives and may change the body: the
+// proxy then reads the whole body before running the hack chain. Any other hack function does not
+// receive the body (and without a *Body function in the chain, the body is streamed untouched).
 export const BODY_HACK_NAME_SUFFIX = 'Body';
 export const WITH_BODY_HACK = Symbol.for('checkout-proxy.withBodyHack');
 export const hackFunctionName = (entry) => /^\s*([A-Za-z_$][\w$]*)/.exec(entry ?? '')?.[1] ?? '';

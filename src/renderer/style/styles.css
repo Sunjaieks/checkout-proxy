@@ -682,7 +682,7 @@ button {
 
 .text-editor {
     width: 98%;
-    font-family: monospace;
+    font-family: 'Menlo', 'Monaco', 'Consolas', monospace;
     font-size: 1em;
     border: 1px solid #ccc;
     padding: 10px;

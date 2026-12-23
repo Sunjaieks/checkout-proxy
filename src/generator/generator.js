@@ -1,5 +1,6 @@
 import { generate } from '@babel/generator';
 import { parse } from '@babel/parser';
+import { BODY_HACK_NAME_SUFFIX } from '../util/sharedUtil.js';
 
 const GENERATE_OPTIONS = {
     comments: true,
@@ -95,6 +96,7 @@ export async function restoreFromCompressedObject(compressedObject) {
  * @param {anyArgs} you can pass any args as a closure for initializing your function
  * @returns {function(requestOptions): modifiedRequestOptions} it is mandatory for nested function to return an object of modified request options 
  */`;
+    const bodyFieldComment = `only passed to hack functions whose name ends with '${BODY_HACK_NAME_SUFFIX}' (case-sensitive); set to any string to replace the body (or null to remove it); leave unchanged or set to undefined to make no change to the body`;
     const sampleExpression1 = `const __hackRequestSample = (...anyArgs) => (requestOptions) => {
   /**
    * data modal of requestOptions: 
@@ -105,7 +107,8 @@ export async function restoreFromCompressedObject(compressedObject) {
    *        headers: object,  //  object representing a http request header. e.g. "{'origin': 'aa.bb.com'}
    *        protocol: 'http' | 'https',  // request protocol. e.g. 'https'
    *        proxyUrl: string,  // proxy url. e.g. 'http://xx.yy.com:80'
-   *        timeout: number}  // a number specifying the socket timeout in milliseconds e.g. 5000
+   *        timeout: number,  // a number specifying the socket timeout in milliseconds e.g. 5000
+   *        body?: string}  // ${bodyFieldComment}
    */ 
   return requestOptions;
 }`;
@@ -117,11 +120,11 @@ export async function restoreFromCompressedObject(compressedObject) {
  */`;
     const sampleExpression2 = `const __hackResponseSample = (...anyArgs) => (requestOptions, originalResponse) => {
   /**
-   * data modal of requestOptions: same as the one in function of __hackRequestSample
+   * data modal of requestOptions: same as the one in function of __hackRequestSample (without body)
    * data modal of originalResponse: 
    *       {code: number,  // response http code
    *        headers: object,  //  object representing a http response header. e.g. "{'origin': 'aa.bb.com'}
-   *       }
+   *        body?: string}  // ${bodyFieldComment}
    */ 
   return originalResponse;
 }`;

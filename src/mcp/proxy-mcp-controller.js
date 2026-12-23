@@ -686,10 +686,10 @@ const HACK_FUNCTION_AUTHORING = Object.freeze({
     },
     bodyContract: {
         withBodyName:
-            'Only a hack function whose NAME ends with "Body" (case-sensitive, e.g. replaceTextInBody) may change ' +
-            "a body. When a rule's hackRequest (or hackResponse) list calls at least one such function, the proxy first " +
-            'reads and decodes the whole body, then runs the list. Otherwise the list runs as soon as the headers are ' +
-            'known and the body is streamed untouched.',
+            'Only a hack function whose NAME ends with "Body" (case-sensitive, e.g. replaceTextInBody) receives and ' +
+            "may change a body. When a rule's hackRequest (or hackResponse) list calls at least one such function, " +
+            'the proxy first reads and decodes the whole body, then runs the list. Otherwise the list runs as soon ' +
+            'as the headers are known and the body is streamed untouched.',
         where:
             'The decoded body is the string requestOptions.body (hackRequest) / response.body (hackResponse). Edit it ' +
             'directly inside the function and return the object; no callback is needed.',
@@ -699,13 +699,18 @@ const HACK_FUNCTION_AUTHORING = Object.freeze({
             undefined: 'Leave the body as it is (also when the field is deleted).'
         },
         otherFunctions:
-            'Functions of the same list whose names do not end with "Body" also find body (they may read it), but whatever they ' +
-            'set it to is discarded.',
-        chaining: 'Functions run in array order; each one finds the body as the previous "...Body" function left it.',
+            'Functions of the same list whose names do not end with "Body" do NOT receive body (the field is absent / ' +
+            'undefined), and if they assign to body anyway the value is ignored and discarded.',
+        chaining:
+            'Functions run in array order; each "...Body" function finds the body as the previous "...Body" function left it.',
         errors:
-            'A function that throws is skipped (the error is logged) and every body change of that list is ignored: the ' +
-            'original body is forwarded. A body that is not a string, null or undefined (a Buffer, an object, a ' +
-            'Promise...) is ignored the same way. Hack functions must be synchronous.',
+            'A function that throws is skipped (the error is logged) and the remaining functions still run. All body ' +
+            'changes of that list are discarded (original bytes forwarded, Content-Encoding/charset restored) when a ' +
+            '"...Body" function throws or sets an invalid body (anything other than string, null or undefined, such ' +
+            'as a Buffer, object or Promise), or when a non-"...Body" function throws while the body was modified by ' +
+            'a "...Body" function. If a non-"...Body" function throws while the body is untouched, surviving ' +
+            "functions' changes (including header-only encoding/charset changes) still apply. Hack functions must be " +
+            'synchronous.',
         timing:
             'Reading the whole body first delays the request until the client has sent all of it, and the response ' +
             'until the target server has sent all of it. End a name with "Body" only when the function really ' +

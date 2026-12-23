@@ -10,7 +10,7 @@ export const AI_DESKTOP_WINDOW_NAME = 'ai-desktop';
 export const GENERATE_CERT_BUTTON_NAME = 'Create and Trust new CA';
 export const APPLY_DEFAULT_AI_DESKTOP = 'AI Desktop command/port is not configured; applied defaults automatically.';
 export const CONFIG_OUTDATED_MESSAGE =
-    'Configuration is outdated. This might cause potential issue. Please use [Edit Config(from main window)]->[Reset Options]->[Reset text area to factory config] to update your configuration.';
+    'Config version is mismatched. This might cause potential issue. Please use [Edit Config(from main window)]->[Reset Options]->[Reset text area to factory config] to update your configuration.';
 export const ASK_TO_RENEW_CA = `Please retry [More]->[${GENERATE_CERT_BUTTON_NAME}].`;
 export const ASK_TO_RENEW_CA_LONG = `Please retry [More]->[${GENERATE_CERT_BUTTON_NAME}], otherwise browser may block the response.`;
 export const IGNORED_ERROR_CODE = { ERR_STREAM_PREMATURE_CLOSE: true, ECONNRESET: true };

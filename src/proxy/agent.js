@@ -84,6 +84,13 @@ function dnsLookupAsync(host, lookupFn) {
  * Establish a SOCKS connection to the destination through the given proxy.
  * Handles protocol type, DNS lookup, authentication, and timeout —
  * matching the behaviour of the reference `socks-proxy-agent` package.
+ *
+ * In-flight cancellation (`onCancelRegister`): while client-side DNS lookup or the SOCKS
+ * handshake is still pending, the underlying TCP socket is not yet tracked in Node's
+ * `http.Agent.sockets`. We instantiate `new SocksClient(socksOpts)` directly (rather than
+ * `SocksClient.createConnection`) and expose a cancel hook so `req.destroy()` or
+ * `agent.destroy()` can call `socksClient.closeSocket()` immediately and avoid leaking
+ * hung upstream handshake sockets.
  */
 async function socksConnect({
     proxyHost,
@@ -101,6 +108,8 @@ async function socksConnect({
     const { type, shouldLookup } = parseSocksProtocol(proxyProtocol);
     let cancelled = false;
     let socksClient = null;
+    // Register cancellation before any await so an early abort during DNS or SOCKS
+    // negotiation immediately tears down the in-flight TCP connection.
     onCancelRegister?.(() => {
         cancelled = true;
         if (socksClient) {
@@ -165,6 +174,7 @@ async function socksConnect({
         }
     });
 
+    // Guard against cancellation racing right as the SOCKS handshake resolves.
     if (cancelled) {
         safeDestroy(socket, null, '[SocksAgent]', true);
         throw new Error('SOCKS connection cancelled');
@@ -190,6 +200,8 @@ export class CustomMixedAgent extends http.Agent {
     proxyProtocol;
     socketOptions;
     proxyUrl;
+    // Track cancel callbacks for async SOCKS handshakes not yet registered in `this.sockets`,
+    // so `destroy()` can immediately close every pending upstream connection.
     _pendingCancels = new Set();
     _destroyed = false;
 
@@ -208,6 +220,7 @@ export class CustomMixedAgent extends http.Agent {
     }
 
     destroy(err) {
+        // Mark destroyed and abort all in-flight SOCKS handshakes before draining pooled sockets.
         this._destroyed = true;
         for (const cancel of this._pendingCancels) {
             try {
@@ -272,6 +285,9 @@ export class CustomMixedAgent extends http.Agent {
             cb(new Error('Agent or request already destroyed'));
             return;
         }
+        // Because `this.connect()` is async, an in-flight SOCKS connection is not yet in
+        // `this.sockets`. Bind cancellation to both `agent.destroy()` (via `_pendingCancels`)
+        // and `req.once('close')` so an aborted client request never leaks a stalled SOCKS socket.
         let cancelInFlight = null;
         const cancelWrapper = () => cancelInFlight?.();
         this._pendingCancels.add(cancelWrapper);
@@ -298,6 +314,7 @@ export class CustomMixedAgent extends http.Agent {
                     req.removeListener('close', onReqClose);
                     this._pendingCancels.delete(cancelWrapper);
                     this.decrementSockets(name, fakeSocket);
+                    // Fallback teardown if the agent or request was destroyed right before resolution.
                     if (this._destroyed || req.destroyed) {
                         safeDestroy(socket?._parentSocksSocket, null, '[SocksAgent]', true);
                         safeDestroy(socket, null, '[SocksAgent]', true);
@@ -377,9 +394,13 @@ export class CustomMixedAgent extends http.Agent {
         const copiedOpts = setServernameFromNonIpHost(opts);
         ['host', 'path', 'port', 'onCancelRegister'].forEach((key) => void delete copiedOpts[key]);
         const tlsSocket = tls.connect({ ...copiedOpts, socket: socksSocket });
-        // Expose underlying SOCKS socket so protocol upgrades (wss://) can clear its idle timeout,
-        // and avoid capturing `req` in a persistent listener on a pooled keep-alive TLSSocket.
+        // Expose underlying SOCKS socket so protocol upgrades (wss://) can clear its idle timeout.
         tlsSocket._parentSocksSocket = socksSocket;
+        // Memory-leak fix: do NOT capture `req` (the initial ClientRequest) inside this listener.
+        // Previously, `tlsSocket.once('error', (err) => req.destroy(err))` retained the completed
+        // first request and its closure context for the entire lifetime of a pooled keep-alive
+        // TLSSocket. Node's `http.Agent` already forwards socket errors to whichever request
+        // currently owns the socket, so we only tear down the socket pair here.
         tlsSocket.on('error', (error) => {
             logError('[socks-agent-error]', error.message);
             safeDestroy(socksSocket, null, '[SocksAgent]', true);
@@ -493,9 +514,17 @@ export class CustomHttpProxyAgent extends http.Agent {
  * `https://` upstream proxy. Forwards custom `lookup` (`lookupCached`) and TLS proxy options
  * (`ALPNProtocols`, SNI `servername`, `rejectUnauthorized`) into `proxyConnectionOptions`, which
  * Node's internal `ProxyConfig` otherwise initializes with `{ host, port }` only.
+ *
+ * In-flight tunnel teardown fix: while waiting for the upstream proxy's `CONNECT 200` response,
+ * Node marks the proxy TCP/TLS socket with `kWaitForProxyTunnel = true` and intentionally withholds
+ * it from `this.sockets` until the tunnel is established. Because of that, calling `req.destroy()`
+ * or `agent.destroy()` mid-CONNECT would leak the pending upstream socket. We track every socket
+ * created by `createConnection()` in `_pendingTunnelSockets` and link it to `req.once('close')`
+ * and `destroy()` so aborted or shut-down tunnels are destroyed immediately.
  */
 export class CustomHttpsProxyAgent extends HttpsAgent {
     proxyConnectionOptions;
+    // Pending proxy-connection sockets awaiting CONNECT 200 (not yet tracked by `this.sockets`).
     _pendingTunnelSockets = new Set();
     _captureNextTunnelSocket = null;
     _destroyed = false;
@@ -522,6 +551,7 @@ export class CustomHttpsProxyAgent extends HttpsAgent {
     }
 
     destroy(err) {
+        // Destroy in-flight CONNECT tunnel sockets that Node's `super.destroy()` does not know about yet.
         this._destroyed = true;
         for (const s of this._pendingTunnelSockets) {
             safeDestroy(s, null, '[CustomHttpsProxyAgent]', true);
@@ -535,6 +565,8 @@ export class CustomHttpsProxyAgent extends HttpsAgent {
             cb(new Error('Agent or request already destroyed'));
             return;
         }
+        // Capture the underlying proxy socket created synchronously inside `super.createSocket`
+        // so aborting `req` before CONNECT 200 tears down the stalled upstream socket immediately.
         let pendingProxySocket = null;
         let tunnelSettled = false;
         const onReqClose = () => {
@@ -555,6 +587,8 @@ export class CustomHttpsProxyAgent extends HttpsAgent {
                 if (pendingProxySocket) {
                     this._pendingTunnelSockets.delete(pendingProxySocket);
                 }
+                // Secondary guard: if the tunnel completed right after `req` or `agent` was destroyed,
+                // tear down both the upgraded TLS socket and the raw proxy socket instead of pooling them.
                 if (!err && tlsOrRawSocket && (this._destroyed || req.destroyed)) {
                     safeDestroy(tlsOrRawSocket, null, '[CustomHttpsProxyAgent]', true);
                     safeDestroy(pendingProxySocket, null, '[CustomHttpsProxyAgent]', true);
@@ -587,6 +621,7 @@ export class CustomHttpsProxyAgent extends HttpsAgent {
                 safeDestroy(socket, null, '[CustomHttpsProxyAgent]', true);
                 return socket;
             }
+            // Register the newly opened proxy socket for in-flight abort / agent.destroy() cleanup.
             this._captureNextTunnelSocket?.(socket);
             this._pendingTunnelSockets.add(socket);
             socket.once('close', () => this._pendingTunnelSockets.delete(socket));

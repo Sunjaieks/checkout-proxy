@@ -27,30 +27,36 @@ const html = (headers = {}) => ({ 'content-type': 'text/html; charset=utf-8', ..
 const run = (fns, body, headers = html()) => runHackChain(fns, { headers: {} }, (f, acc) => f(acc), { body, headers });
 
 describe('runHackChain', () => {
-    test('every function finds the current body; only a "with body" function changes it', () => {
+    test('only "with body" functions receive the body; other functions do not see it and their body writes are ignored', () => {
         const seen = [];
+        const hasBody = [];
         const fns = [
             (acc) => {
                 seen.push(acc.body);
+                hasBody.push('body' in acc);
                 acc.body = 'ignored';
                 return acc;
             },
             markWithBodyHack((acc) => {
                 seen.push(acc.body);
+                hasBody.push('body' in acc);
                 acc.body += '1';
                 return acc;
             }),
             (acc) => {
                 seen.push(acc.body);
-                return { ...acc, body: 'also ignored' };
+                hasBody.push('body' in acc);
+                return { ...acc, body: Promise.resolve('also ignored') };
             },
             markWithBodyHack((acc) => {
                 seen.push(acc.body);
+                hasBody.push('body' in acc);
                 return { ...acc, body: acc.body + '2' };
             })
         ];
         const { result, body, error } = run(fns, 'a');
-        expect(seen).toEqual(['a', 'a', 'a1', 'a1']);
+        expect(seen).toEqual([undefined, 'a', undefined, 'a1']);
+        expect(hasBody).toEqual([false, true, false, true]);
         expect(body).toBe('a12');
         expect(error).toBeNull();
         expect('body' in result).toBe(false);
@@ -111,12 +117,17 @@ describe('runHackChain', () => {
     });
 
     test('a "with body" predicate is evaluated on the original headers', () => {
+        const seen = [];
         const htmlOnly = markWithBodyHack(
-            (acc) => ({ ...acc, body: 'x' }),
+            (acc) => {
+                seen.push('body' in acc ? acc.body : '<absent>');
+                return { ...acc, body: 'x' };
+            },
             (h) => h['content-type'] === 'text/html'
         );
         expect(run([htmlOnly], 'a', { 'content-type': 'text/html' }).body).toBe('x');
         expect(run([htmlOnly], 'a', { 'content-type': 'text/css' }).body).toBe('a');
+        expect(seen).toEqual(['a', '<absent>']);
         expect(chainWantsBody([htmlOnly], { 'content-type': 'text/css' })).toBe(false);
         expect(chainWantsBody([(acc) => acc, htmlOnly], { 'content-type': 'text/html' })).toBe(true);
         expect(chainWantsBody(undefined, {})).toBe(false);

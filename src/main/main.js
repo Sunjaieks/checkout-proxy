@@ -1619,7 +1619,7 @@ ipcMain.handle('generate-ca', async () => {
                     startServers = getStartServers(errorStateCallback, onRuntimeServerError);
                 });
             } catch (e) {
-                mainWindow.webContents.send('proxy-status-update', { error: e.message });
+                mainWindow.webContents.send('proxy-status-update', { error: e.message, activeProfileIndex });
                 return { success: false, error: e.message };
             }
             try {

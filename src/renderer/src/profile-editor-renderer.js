@@ -4,11 +4,10 @@ import 'ace-builds/src-min-noconflict/ext-searchbox';
 import 'ace-builds/src-min-noconflict/mode-json';
 import 'ace-builds/src-min-noconflict/theme-xcode';
 import jsonWorker from 'ace-builds/src-min-noconflict/worker-json?url';
-import { config } from 'ace-builds';
 import { CONFIG_OUTDATED_MESSAGE, PROFILE_EDITOR_WINDOW_NAME } from '../../constant/constant.js';
 import { GlobalSettingsForm, ProfileForm } from './components/config-form.js';
 
-config.setModuleUrl('ace/mode/json_worker', jsonWorker);
+ace.config.setModuleUrl('ace/mode/json_worker', jsonWorker);
 
 const TAB_COUNT = 4;
 

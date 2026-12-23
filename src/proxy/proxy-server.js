@@ -107,13 +107,18 @@ let sharedLeafKeys = null; // { publicKey, keyPem } — pre-warmed in background
 let sharedLeafKeysPromise = null;
 let sharedLeafKeysEpoch = 0;
 
+// Managed keep-alive agents for direct upstream connections (no upstream proxy).
+// Avoids falling back to Node's process-wide http.globalAgent / https.globalAgent so
+// `clearAgentCache()` / server shutdown can explicitly destroy and reclaim all idle sockets.
 let directHttpAgent = null;
 let directHttpsAgent = null;
 
 const SERVER_REQUEST_TIMEOUT_SEC = 1200; // seconds
 // Reaching the target (DNS lookup + TCP connect) must not take longer, or the client gets a 504.
 const CONNECT_TIMEOUT_MS = 20_000;
-// Client first-byte / TLS ClientHello handshake timeout after CONNECT 200 is sent.
+// Bounds two pre-HTTP phases after CONNECT 200 that are not covered by httpServer/httpsServer
+// `requestTimeout`: (1) waiting for the client's first protocol-sniff byte, and (2) completing
+// the inline MITM `tls.TLSSocket` handshake before `'secure'` fires.
 const MITM_HANDSHAKE_TIMEOUT_MS = 30_000;
 
 const gunzipAsync = promisify(zlib.gunzip);
@@ -202,6 +207,8 @@ function clearSecureContextCache() {
 
 export function clearAgentCache() {
     agentCache.clear();
+    // Explicitly destroy managed direct keep-alive agents so idle direct upstream sockets
+    // are closed immediately on profile switch / stopServers instead of lingering in Node's globalAgent.
     if (directHttpAgent) {
         safeDestroy(directHttpAgent, null, '[DirectHttpAgent]', true);
         directHttpAgent = null;
@@ -212,6 +219,8 @@ export function clearAgentCache() {
     }
 }
 
+// Return a dedicated keep-alive agent (with cached DNS lookup and timeout) for direct connections
+// instead of leaving `agent: undefined`, which would pool sockets in Node's unmanaged globalAgent.
 const getDirectAgent = (protocol) => {
     if (protocol === 'https') {
         if (!directHttpsAgent) {
@@ -1065,6 +1074,8 @@ const sendPrefetchedRequest = async ({
     logPrefix,
     onPipelineDone
 }) => {
+    // Guard up front before any unread/overflow fallback branch: if the client already aborted
+    // while `collectStream` was prefetching, skip launching an orphaned upstream request.
     if (clientRes.destroyed || clientRes.writableEnded) return;
     const originalHeaders = clientReq.headers;
     options.headers = options.headers || {};
@@ -1074,6 +1085,8 @@ const sendPrefetchedRequest = async ({
         if (prefetched.overflow) restoreEncodingHeaders(options.headers, originalHeaders);
         if (clientRes.destroyed || clientRes.writableEnded) return;
         const proxyReq = startProxyRequest();
+        // Replay bytes already drained from clientReq before collectStream paused on overflow (empty when unread),
+        // then resume & pipe the remaining stream to proxyReq (handling backpressure, errors, and final .end()).
         prefetched.chunks.forEach((chunk) => proxyReq.write(chunk));
         pipeline(clientReq, proxyReq, onPipelineDone);
         return;
@@ -1115,6 +1128,9 @@ const sendPrefetchedResponse = async ({
     shouldLog,
     logPrefix
 }) => {
+    // Socket-cleanup fix: check downstream disconnect BEFORE entering the `unread || overflow`
+    // fallback paths (and again after async `settlePrefetchedBody`). Writing/piping into an
+    // already-closed `clientRes` could otherwise fail to destroy `proxyRes`, leaking the upstream socket.
     if (clientRes.destroyed || clientRes.writableEnded) {
         safeDestroy(proxyRes, null, logPrefix);
         return;
@@ -1134,6 +1150,8 @@ const sendPrefetchedResponse = async ({
             return;
         }
         if (!writeRewrittenHead(clientRes, proxyRes, code, headers, logPrefix)) return;
+        // Replay bytes already drained from proxyRes before collectStream paused on overflow (empty when unread),
+        // then resume & pipe the rest of proxyRes to clientRes (plus any trailing headers and final .end()).
         prefetched.chunks.forEach((chunk) => clientRes.write(chunk));
         pipeResponseAndMaybeAddTrailers(proxyRes, clientRes, logPrefix, logError);
         return;
@@ -1143,6 +1161,10 @@ const sendPrefetchedResponse = async ({
         : { buffer: prefetched.raw, reason: null, untouchedHeaders: true };
     if (settled.text === undefined) {
         if (settled.reason) logError(`${logPrefix} response body change ignored: ${settled.reason}`);
+        // When settlePrefetchedBody fell back to the original raw bytes (error / undecodable / unencodable),
+        // roll back Content-Encoding & charset so the headers match those raw bytes. When untouchedHeaders is
+        // true, a hack turned the status into 1xx/204/206/304 (body not rewritable or omitted on the wire),
+        // so keep the hack's headers as-is instead of overwriting them with originalHeaders.
         if (!settled.untouchedHeaders) restoreEncodingHeaders(headers, originalHeaders);
         storeForwardedBody(proxyRes, originalHeaders, [prefetched.raw], logId, 'resBody', shouldLog, settled.reason);
     } else {
@@ -1198,6 +1220,8 @@ const sendRewrittenRequest = async ({
         storeForwardedBody(clientReq, clientReq.headers, chunks, logId, 'reqBody', shouldLog, overflowReason(overflow));
         restoreEncodingHeaders(options.headers, clientReq.headers);
         const proxyReq = startProxyRequest();
+        // collectStream paused clientReq on overflow after draining `chunks`: flush those leading bytes first,
+        // then resume & pipe the remaining unread tail of clientReq to proxyReq (and call .end() at EOF).
         chunks.forEach((chunk) => proxyReq.write(chunk));
         pipeline(clientReq, proxyReq, onPipelineDone);
         return;
@@ -1263,6 +1287,8 @@ const sendRewrittenResponse = async ({ proxyRes, clientRes, plan, code, headers 
         }
         return;
     }
+    // Re-check after async `collectStream(proxyRes)` / `transformBody`: if the client disconnected
+    // while buffering, destroy `proxyRes` immediately so the upstream response socket is released.
     if (clientRes.destroyed || clientRes.writableEnded) {
         safeDestroy(proxyRes, null, logPrefix);
         return;
@@ -1278,6 +1304,8 @@ const sendRewrittenResponse = async ({ proxyRes, clientRes, plan, code, headers 
         });
         restoreEncodingHeaders(headers, proxyRes.headers);
         if (!writeRewrittenHead(clientRes, proxyRes, code, headers, logPrefix)) return;
+        // collectStream paused proxyRes on overflow after draining `chunks`: flush those leading bytes first,
+        // then resume & pipe the remaining unread tail of proxyRes to clientRes (plus trailers and final .end()).
         chunks.forEach((chunk) => clientRes.write(chunk));
         pipeResponseAndMaybeAddTrailers(proxyRes, clientRes, logPrefix, logError);
         return;
@@ -1407,6 +1435,11 @@ const upgradeRoute = (profile, compiledRouting, host, port, secure) => {
 };
 
 const UPGRADE_FRAMES_NOT_RECORDED = '[Checkout-Proxy]Data after the protocol switch is relayed, not recorded.';
+// Serializes an upstream http.IncomingMessage's status line and headers into raw HTTP wire format
+// ending with CRLF CRLF so it can be written directly to a raw clientSocket.
+//   - res:        upstream http.IncomingMessage (reads httpVersion, statusCode, statusMessage, and rawHeaders).
+//   - extraLines: optional array of extra "Header-Name: value" lines appended after res.rawHeaders (default: []).
+//   - skip:       optional predicate (lowerCaseHeaderName) => boolean; matching headers are omitted (default: keep all).
 const rawResponseHead = (res, extraLines = [], skip = () => false) => {
     const lines = [`HTTP/${res.httpVersion} ${res.statusCode} ${res.statusMessage || ''}`.trimEnd()];
     for (let i = 0; i < res.rawHeaders.length; i += 2) {
@@ -1429,9 +1462,19 @@ const limitConnectTime = (proxyReq, onTimeout) => {
     const timer = setTimeout(onTimeout, CONNECT_TIMEOUT_MS);
     const stop = () => clearTimeout(timer);
     proxyReq.once('socket', (socket) => {
-        // alpnProtocol stays null until the handshake has finished (then false or the protocol name).
+        // Branch 1 — HTTPS / TLSSocket whose TLS handshake has not finished yet:
+        //   - Checked before `socket.connecting` because a TLSSocket wrapped over an already-open proxy/SOCKS
+        //     tunnel has `connecting === false` while still mid-handshake, and for direct HTTPS we still want
+        //     to wait for 'secureConnect' (not just TCP 'connect').
+        //   - `alpnProtocol` is `null` only before the TLS handshake completes (afterwards Node sets it to
+        //     either the negotiated protocol name or `false`, never `null`). We cannot use `socket.authorized`
+        //     because `rejectUnauthorized: false` leaves it `false` even after a completed handshake.
         if (socket.encrypted && socket.alpnProtocol === null) socket.once('secureConnect', stop);
+        // Branch 2 — Plain HTTP / net.Socket still performing DNS lookup or TCP 3-way handshake.
         else if (socket.connecting) socket.once('connect', stop);
+        // Branch 3 — Socket is already ready (reused from the keep-alive pool, or already connected before
+        // being handed to proxyReq by an async agent like SOCKS): clear the timer immediately, since
+        // 'connect'/'secureConnect' already fired earlier and would never fire again.
         else stop();
     });
     proxyReq.once('close', stop);
@@ -1502,6 +1545,14 @@ const relayUpgrade = ({ clientReq, clientSocket, head, path, route, profile, log
     clientSocket.once('close', () => {
         if (fail()) safeDestroy(proxyReq, null, logPrefix);
     });
+    // When called: Node's ClientRequest emits 'upgrade' (instead of 'response') when the upstream accepts the
+    //   protocol switch (e.g. WebSocket) with `101 Switching Protocols` and detaches the socket from HTTP parsing.
+    //   - res:      http.IncomingMessage for the upstream's 101 handshake response (status line & headers).
+    //   - upSocket: raw duplex net.Socket/tls.TLSSocket to the upstream, detached from HTTP parsing.
+    //   - upHead:   Buffer of any leading post-upgrade bytes already received from the upstream after the 101 headers.
+    // What it does: records the 101 handshake in Console, clears idle timeouts on both ends for the long-lived
+    //   tunnel, writes the 101 response head plus any buffered leading bytes (upHead -> client, client's head ->
+    //   upstream), pipes both sockets bidirectionally, and couples their close events to destroy both ends together.
     proxyReq.on('upgrade', (res, upSocket, upHead) => {
         answered = true;
         updateConsoleLogEntry(
@@ -1532,6 +1583,12 @@ const relayUpgrade = ({ clientReq, clientSocket, head, path, route, profile, log
         upSocket.once('close', () => cleanup());
         clientSocket.once('close', () => cleanup());
     });
+    // When called: Node's ClientRequest emits 'response' (instead of 'upgrade') when the upstream does NOT switch
+    //   protocols and replies with a normal non-101 HTTP response (e.g. 401/403/404 rejection or 200).
+    //   - res: http.IncomingMessage for the upstream's HTTP response (headers + decoded body stream).
+    // What it does: records the status/headers/body in Console, strips hop-by-hop framing headers (since `res`
+    //   emits an already-dechunked body stream and `clientSocket` is a raw socket), writes the response head with
+    //   `Connection: close`, and pipelines the body to `clientSocket` (closing the socket when done to delimit EOF).
     proxyReq.on('response', (res) => {
         answered = true;
         updateConsoleLogEntry(
@@ -1645,6 +1702,9 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                         safeDestroy(tlsSocket, err, logPrefix);
                         safeDestroy(cliSoc, err, logPrefix);
                     });
+                    // Timeout protection: an inline `tls.TLSSocket` is not yet owned by `httpsServer`
+                    // (so HTTP `requestTimeout` does not apply yet). Abort stalled TLS handshakes after
+                    // `MITM_HANDSHAKE_TIMEOUT_MS` and destroy both sockets; cleared when `'secure'` fires.
                     handshakeTimer = setTimeout(() => {
                         cleanup(new Error(`TLS handshake timed out after ${MITM_HANDSHAKE_TIMEOUT_MS / 1000}s`));
                     }, MITM_HANDSHAKE_TIMEOUT_MS);
@@ -1731,8 +1791,11 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                             }
                         }
 
-                        // Use pipe() instead of bidirectional pipeline(): two pipeline() calls register 11 'close'
-                        // listeners on cliSoc and trigger MaxListenersExceededWarning; cleanup() already tears down both.
+                        // MaxListenersExceededWarning fix: `openTunnel` already attaches idempotent
+                        // `error`/`close` teardown (`cleanup()`) to both `cliSoc` and `svrSoc`. Using
+                        // bidirectional `stream.pipeline()` registered internal `eos()` `'close'` listeners
+                        // twice, reaching 11 `'close'` listeners on `cliSoc` and triggering Node's leak
+                        // warning under load. Plain `pipe()` reuses `cleanup()` without listener bloat.
                         cliSoc.pipe(svrSoc);
                         svrSoc.pipe(cliSoc);
                     });
@@ -1800,6 +1863,9 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                     if (cliHead?.length) {
                         route(cliHead);
                     } else {
+                        // Timeout protection: after sending `200 Connection Established`, `cliSoc` is
+                        // between servers while waiting for the first byte to sniff TLS vs plaintext.
+                        // Without a timer, a silent client would keep `cliSoc` open indefinitely.
                         sniffTimer = setTimeout(() => {
                             sniffTimer = null;
                             cliSoc.off('data', route);

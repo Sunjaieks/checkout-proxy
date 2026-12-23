@@ -168,8 +168,9 @@ beforeAll(async () => {
             return res;
         },
         appendBodyText: (s) => (opts, res) => {
-            res.headers['x-append-saw'] = res.body;
-            res.body += s;
+            res.headers['x-append-saw'] = String(res.body);
+            res.headers['x-append-has-body'] = String('body' in res);
+            res.body = 'ignored' + s;
             return res;
         },
         tagJsonBody: (key) => (opts) => {
@@ -554,13 +555,14 @@ describe('response body', () => {
         await expect(waitForBody('/stream', 'resBody')).resolves.toBe('first-second');
     });
 
-    test('in a chain with a "with body" hack, other hacks read the body but their changes are reverted', async () => {
+    test('in a chain with a "with body" hack, other hacks do not receive body and their body writes are ignored', async () => {
         upstreamRoutes['/mixed'] = (req, res) => {
             res.writeHead(200, { 'content-type': 'text/plain' });
             res.end('orig');
         };
         responseHacks[0] = (opts, res) => {
-            res.headers['x-first-saw'] = res.body;
+            res.headers['x-first-saw'] = String(res.body);
+            res.headers['x-first-has-body'] = String('body' in res);
             res.body = 'dropped';
             return res;
         };
@@ -570,19 +572,21 @@ describe('response body', () => {
             return res;
         });
         const res = await request({ path: '/mixed' });
-        expect(res.headers['x-first-saw']).toBe('orig');
+        expect(res.headers['x-first-saw']).toBe('undefined');
+        expect(res.headers['x-first-has-body']).toBe('false');
         expect(res.headers['x-second-saw']).toBe('orig');
         expect(res.raw.toString()).toBe('orig+');
         await expect(waitForBody('/mixed', 'resBody')).resolves.toBe('orig+');
     });
 
-    test('hacks referenced by name: only a name ending with "Body" changes the body, not one merely containing it', async () => {
+    test('hacks referenced by name: only a name ending with "Body" receives and changes the body, not one merely containing it', async () => {
         upstreamRoutes['/named'] = (req, res) => {
             res.writeHead(200, { 'content-type': 'text/plain' });
             res.end('a');
         };
         const res = await request({ path: '/named', host: 'named-hack.test' });
-        expect(res.headers['x-append-saw']).toBe('a');
+        expect(res.headers['x-append-saw']).toBe('undefined');
+        expect(res.headers['x-append-has-body']).toBe('false');
         expect(res.raw.toString()).toBe('a!');
     });
 

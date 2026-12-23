@@ -1,15 +1,16 @@
 /**
  * Body rewriting for hack functions.
  *
- * Only a hack function marked "with body" (its name ends with "Body") may change a body. When
- * a chain holds one, the whole body is read and decoded BEFORE the chain runs, and every function
- * of the chain finds it as a string in `requestOptions.body` / `response.body`. After a "with
- * body" function the field means
+ * Only a hack function marked "with body" (its name ends with "Body") receives and may change a
+ * body. When a chain holds one, the whole body is read and decoded BEFORE the chain runs, and each
+ * "with body" function finds it as a string in `requestOptions.body` / `response.body`. After a
+ * "with body" function the field means
  *   - a string             -> the body is replaced by it
  *   - null                 -> the body is removed
  *   - undefined / deleted  -> unchanged by this function
- * Changes made by any other function are discarded. Without a "with body" function the chain runs
- * as soon as the headers are known and the body is streamed untouched.
+ * Other functions in the chain do not receive `body`, and any value they assign to it is discarded.
+ * Without a "with body" function the chain runs as soon as the headers are known and the body is
+ * streamed untouched.
  * The body is only offered when the ORIGINAL body is one the Console can display (same
  * Content-Type / charset rules as `collectBodyFromStream`) and decodes losslessly; otherwise
  * `body` stays undefined and the original bytes are forwarded. The result is re-encoded with the
@@ -25,7 +26,7 @@ import { isDisplayableContentType, isSupportedCharset, parseCharset, parseMetaCh
 // Raw (still compressed) bytes buffered before giving up on a rewrite and streaming instead.
 export const MAX_REWRITE_RAW_BYTES = 8 * 1024 * 1024;
 // Raw bytes buffered across ALL rewrites in flight; past it new chunks fall back to streaming.
-export const MAX_REWRITE_TOTAL_BYTES = 64 * 1024 * 1024;
+export const MAX_REWRITE_TOTAL_BYTES = 256 * 1024 * 1024;
 // Decompression output cap, so a small compressed body cannot expand without bound.
 export const MAX_REWRITE_DECODED_BYTES = 32 * 1024 * 1024;
 // A body still arriving after this long (streamed HTML, long polling) is streamed instead.
@@ -99,8 +100,9 @@ const bodyValueError = (value) => {
 
 /**
  * Run a hack chain exactly like the former `reduce`. `body` is the decoded original body when the
- * chain may change it (undefined otherwise): it is put in the `body` field before each function,
- * and only a "with body" function's change is kept. The field never leaves the chain. Returns
+ * chain may change it (undefined otherwise): it is put in the `body` field ONLY before each "with
+ * body" function (other functions do not receive `body`, and any value they assign to it is
+ * discarded). The field never leaves the chain. Returns
  *   result     the chain's result, without `body`
  *   body       the final body (string or null) when it was offered, otherwise undefined
  *   error      why the body change must be ignored: a "with body" function set an invalid value or
@@ -116,8 +118,9 @@ export const runHackChain = (fns, initial, invoke, { body, headers, onError } = 
     let attempted = false;
     let acc = initial;
     for (const fn of fns || []) {
+        const canAccessBody = wantsBody(fn, headers);
         if (acc && typeof acc === 'object') {
-            if (offered) acc.body = current;
+            if (offered && canAccessBody) acc.body = current;
             else delete acc.body;
         }
         try {
@@ -125,19 +128,26 @@ export const runHackChain = (fns, initial, invoke, { body, headers, onError } = 
         } catch (err) {
             onError?.(err);
             const message = err?.message || String(err);
-            if (wantsBody(fn, headers)) error = error || message;
+            if (canAccessBody) error = error || message;
             else thrown = thrown || message;
             continue;
         }
         if (!acc || typeof acc !== 'object') continue;
         const value = acc.body;
         delete acc.body;
-        if (value === undefined || !wantsBody(fn, headers)) continue;
+        if (value === undefined || !canAccessBody) continue;
         if (!offered) attempted = true;
         else if (value === null || typeof value === 'string') current = value;
         else error = error || bodyValueError(value);
     }
     if (acc && typeof acc === 'object') delete acc.body;
+    // `error` causes the caller to discard the body rewrite, restore encoding/charset headers, and show a
+    // "Body modification ignored" notice in the Console:
+    // - A throw from a non-body function while the body is untouched (current === body) must not set `error`,
+    //   otherwise the Console shows a misleading notice and other functions' valid Content-Encoding/charset
+    //   changes get rolled back.
+    // - If the body was modified (current !== body), conservatively promote `thrown` to `error` and abandon
+    //   the rewrite in case the failing function was meant to pair header/option updates with the new body.
     if (thrown && current !== body) error = error || thrown;
     return { result: acc, body: offered ? current : undefined, error, attempted };
 };
