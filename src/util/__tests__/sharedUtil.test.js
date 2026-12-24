@@ -12,8 +12,12 @@ const {
     checkAiSettings,
     checkGlobalSettings,
     checkConfig,
-    checkProfile
+    checkProfile,
+    profileMoveTarget,
+    movedIndex,
+    resolveProfileIndex
 } = require('../sharedUtil.js');
+const { createHackFunction, EVIDENCE_TOOLBAR_HACK, hackFunctionName, WITH_BODY_HACK } = require('../sharedUtil.js');
 const { MCP_DEFAULT_HOST } = require('../../constant/constant.js');
 
 describe('checkProfile decorator', () => {
@@ -49,9 +53,7 @@ describe('getMcpServerSettings (reads from globalSettings.ai)', () => {
         expect(getMcpServerSettings({}).enabled).toBe(false);
         expect(getMcpServerSettings(undefined)).toEqual({ enabled: false, port: undefined, host: MCP_DEFAULT_HOST });
         // The old `mcpServer` location is intentionally ignored now.
-        expect(getMcpServerSettings({ globalSettings: { mcpServer: { enabled: true, port: 9000 } } }).enabled).toBe(
-            false
-        );
+        expect(getMcpServerSettings({ globalSettings: { mcpServer: { enabled: true, port: 9000 } } }).enabled).toBe(false);
     });
 });
 
@@ -101,9 +103,7 @@ describe('checkAiSettings', () => {
     test('accepts absence and well-formed objects', () => {
         expect(checkAiSettings(undefined)).toBeUndefined();
         expect(checkAiSettings(null)).toBeNull();
-        expect(() =>
-            checkAiSettings({ mcpEnabled: true, mcpPort: 18888, guiCommand: 'cloudcli', guiPort: 18887 })
-        ).not.toThrow();
+        expect(() => checkAiSettings({ mcpEnabled: true, mcpPort: 18888, guiCommand: 'cloudcli', guiPort: 18887 })).not.toThrow();
         expect(() => checkAiSettings({})).not.toThrow();
     });
 
@@ -161,5 +161,113 @@ describe('checkConfig with ai under globalSettings', () => {
     test('throws when the nested ai mcpPort is invalid', () => {
         const bad = { ...baseConfig, globalSettings: { ai: { mcpPort: 70000 } } };
         expect(() => checkConfig(JSON.stringify(bad))).toThrow(/mcpPort/);
+    });
+});
+
+describe('profileMoveTarget', () => {
+    test('wraps around', () => {
+        expect(profileMoveTarget(0, -1, 4)).toBe(3);
+        expect(profileMoveTarget(3, 1, 4)).toBe(0);
+        expect(profileMoveTarget(1, 1, 4)).toBe(2);
+        expect(profileMoveTarget(2, -1, 4)).toBe(1);
+    });
+    test('returns -1 for invalid input', () => {
+        for (const args of [
+            [0, 1, 1],
+            [4, 1, 4],
+            [-1, 1, 4],
+            [1, 2, 4],
+            [1, 1.5, 4],
+            [1.5, 1, 4]
+        ]) {
+            expect(profileMoveTarget(...args)).toBe(-1);
+        }
+    });
+});
+
+describe('movedIndex', () => {
+    test('leaves -1 and out-of-range indexes unchanged', () => {
+        expect(movedIndex(-1, 0, 2)).toBe(-1);
+        expect(movedIndex(-9, 2, 0)).toBe(-9);
+    });
+    test('matches splice semantics for every from/to pair', () => {
+        for (let n = 2; n <= 5; n++) {
+            for (let from = 0; from < n; from++) {
+                for (let to = 0; to < n; to++) {
+                    const arr = Array.from({ length: n }, (_, k) => k);
+                    const [item] = arr.splice(from, 1);
+                    arr.splice(to, 0, item);
+                    for (let k = 0; k < n; k++) {
+                        expect(arr[movedIndex(k, from, to)]).toBe(k);
+                    }
+                }
+            }
+        }
+    });
+});
+
+describe('resolveProfileIndex', () => {
+    const list = [{ name: 'a' }, { name: 'b' }, { name: 'c' }];
+    test('keeps the index while the profile is still there', () => {
+        expect(resolveProfileIndex(list, 1, 'b')).toBe(1);
+    });
+    test('follows the profile by name after it moved', () => {
+        expect(resolveProfileIndex([{ name: 'b' }, { name: 'a' }, { name: 'c' }], 1, 'b')).toBe(0);
+    });
+    test('returns -2 (invalid) when the profile is gone', () => {
+        expect(resolveProfileIndex([{ name: 'a' }, { name: 'c' }], 1, 'b')).toBe(-2);
+    });
+    test('Direct Connect and unknown names pass through unchanged', () => {
+        expect(resolveProfileIndex(list, -1, undefined)).toBe(-1);
+        expect(resolveProfileIndex(list, 7, undefined)).toBe(7);
+    });
+});
+
+describe('createHackFunction: names ending with "Body"', () => {
+    const shared = (opts) => opts;
+    const env = {
+        editBody: (suffix) => (opts) => ({ ...opts, body: opts.body + suffix }),
+        headerOnly: () => (opts) => opts,
+        sharedBody: () => shared,
+        lowercasebody: () => (opts) => opts,
+        setBodyLengthHeader: () => (opts) => opts
+    };
+
+    test('the name is the leading identifier of the call', () => {
+        expect(hackFunctionName("  editBody('x', 1)")).toBe('editBody');
+        expect(hackFunctionName('$fn_2()')).toBe('$fn_2');
+        expect(hackFunctionName('')).toBe('');
+    });
+
+    test('only a name ending with "Body" (case-sensitive) is marked, and it still runs the function', () => {
+        const [edit, header, lower, inside, empty] = createHackFunction(env, [
+            "editBody('!')",
+            'headerOnly()',
+            'lowercasebody()',
+            'setBodyLengthHeader()',
+            ' '
+        ]);
+        expect(edit[WITH_BODY_HACK]).toBe(true);
+        expect(edit({ body: 'a' }).body).toBe('a!');
+        expect(header[WITH_BODY_HACK]).toBeUndefined();
+        expect(lower[WITH_BODY_HACK]).toBeUndefined();
+        expect(inside[WITH_BODY_HACK]).toBeUndefined();
+        expect(empty({ a: 1 })).toEqual({ a: 1 });
+        expect(empty[WITH_BODY_HACK]).toBeUndefined();
+    });
+
+    test('the Evidence Mode toolbar called by its name is a usual "with body" function, marked as the toolbar', () => {
+        const toolbarEnv = { injectEvidenceToolbarToBody: () => (opts, res) => res, otherToolbarBody: () => shared };
+        const [toolbar, other] = createHackFunction(toolbarEnv, ['injectEvidenceToolbarToBody()', 'otherToolbarBody()']);
+        expect(toolbar[WITH_BODY_HACK]).toBe(true);
+        expect(toolbar[EVIDENCE_TOOLBAR_HACK]).toBe(true);
+        expect(other[WITH_BODY_HACK]).toBe(true);
+        expect(other[EVIDENCE_TOOLBAR_HACK]).toBeUndefined();
+    });
+
+    test('marking wraps the function instead of tagging a function that may be shared', () => {
+        const [marked] = createHackFunction(env, ['sharedBody()']);
+        expect(marked).not.toBe(shared);
+        expect(shared[WITH_BODY_HACK]).toBeUndefined();
     });
 });

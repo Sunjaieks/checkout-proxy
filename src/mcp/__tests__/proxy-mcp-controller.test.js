@@ -22,7 +22,7 @@ const DEFAULT_CONFIG = require('../../constant/default-config.json');
 
 // Build a controller with mock proxy-control handlers and tracking of calls/state.
 function makeHandlers(overrides = {}) {
-    const calls = { start: [], stop: 0, saveProfile: [], saveGlobalSettings: [] };
+    const calls = { start: [], stop: 0, saveProfile: [], saveGlobalSettings: [], saveHackFunctions: [] };
     const globalSettingsStore = overrides.globalSettings || {
         ai: { mcpEnabled: true, mcpPort: 18888 },
         others: { recording: true },
@@ -40,11 +40,8 @@ function makeHandlers(overrides = {}) {
         getState: () => state,
         getEffectiveProfile: overrides.getEffectiveProfile || (() => null),
         getConfiguration:
-            'getConfiguration' in overrides
-                ? overrides.getConfiguration
-                : () => ({ configVersion: 1, profile: profiles }),
-        getUsageGuide:
-            'getUsageGuide' in overrides ? overrides.getUsageGuide : () => '# Checkout-Proxy User Guide\n\nGuide.',
+            'getConfiguration' in overrides ? overrides.getConfiguration : () => ({ configVersion: 1, profile: profiles }),
+        getUsageGuide: 'getUsageGuide' in overrides ? overrides.getUsageGuide : () => '# Checkout-Proxy User Guide\n\nGuide.',
         getHackFunctions:
             'getHackFunctions' in overrides
                 ? overrides.getHackFunctions
@@ -88,6 +85,13 @@ function makeHandlers(overrides = {}) {
                           return { success: true, globalSettings: JSON.parse(JSON.stringify(globalSettingsStore)) };
                       }
                       return { success: true };
+                  },
+        saveHackFunctions:
+            'saveHackFunctions' in overrides
+                ? overrides.saveHackFunctions
+                : async ({ changes }) => {
+                      calls.saveHackFunctions.push(changes);
+                      return { success: true };
                   }
     };
     return { handlers, calls, profiles, globalSettingsStore };
@@ -127,10 +131,10 @@ describe('tool definitions', () => {
         expect(description).toMatch(/no undo/i);
     });
 
-    test('list_hack_functions is mandatory before using OR suggesting a hack entry', () => {
+    test('get_hack_function_guide is mandatory before using OR suggesting a hack entry', () => {
         const { handlers } = makeHandlers();
         const controller = createProxyMcpController(handlers);
-        const { description } = controller.tools.find((t) => t.name === TOOL_NAMES.LIST_HACK_FUNCTIONS);
+        const { description } = controller.tools.find((t) => t.name === TOOL_NAMES.GET_HACK_FUNCTION_GUIDE);
         expect(description).toMatch(/MUST CALL THIS TOOL BEFORE YOU USE OR EVEN SUGGEST/);
         expect(description).toMatch(/hackRequest/);
         // Also required when touching a profile whose existing rules already carry hacks.
@@ -172,12 +176,12 @@ describe('tool definitions', () => {
         expect(tool.description).toMatch(/REPLACES the stored one entirely/);
     });
 
-    test('manage_profile makes list_hack_functions conditional, not unconditional', () => {
+    test('manage_profile makes get_hack_function_guide conditional, not unconditional', () => {
         const { handlers } = makeHandlers();
         const controller = createProxyMcpController(handlers);
         const { description } = controller.tools.find((t) => t.name === TOOL_NAMES.MANAGE_PROFILE);
         // Required in both directions: existing hacks on the target, or hacks in what you write.
-        expect(description).toMatch(/"list_hack_functions", is MANDATORY whenever hacks are involved/);
+        expect(description).toMatch(/"get_hack_function_guide", is MANDATORY whenever hacks are involved/);
         expect(description).toMatch(/already contains hackRequest or hackResponse/);
         expect(description).toMatch(/about to write will contain them/);
         // ...and explicitly not required otherwise.
@@ -417,17 +421,18 @@ describe('dispatch & serialization', () => {
     });
 });
 
-describe('list_hack_functions', () => {
+describe('get_hack_function_guide', () => {
     const BUILT_INS = [
         'overwriteCookiesInResponseHeaders',
         'overwriteCookiesInRequestHeaders',
-        'overwriteRuleForPath'
+        'overwriteRuleForPath',
+        'injectEvidenceToolbarToBody'
     ];
 
-    test('lists the three shipped built-ins with the usage doc from default-config.json', async () => {
+    test('lists the shipped built-ins with the usage doc from default-config.json', async () => {
         const { handlers } = makeHandlers();
         const controller = createProxyMcpController(handlers);
-        const payload = parsePayload(await controller.callTool(TOOL_NAMES.LIST_HACK_FUNCTIONS, {}));
+        const payload = parsePayload(await controller.callTool(TOOL_NAMES.GET_HACK_FUNCTION_GUIDE, {}));
         expect(payload.ok).toBe(true);
         expect(payload.functions.map((f) => f.name).sort()).toEqual([...BUILT_INS].sort());
         payload.functions.forEach((f) => {
@@ -442,7 +447,7 @@ describe('list_hack_functions', () => {
     test('each built-in doc carries a ready-to-paste call example', async () => {
         const { handlers } = makeHandlers();
         const controller = createProxyMcpController(handlers);
-        const payload = parsePayload(await controller.callTool(TOOL_NAMES.LIST_HACK_FUNCTIONS, {}));
+        const payload = parsePayload(await controller.callTool(TOOL_NAMES.GET_HACK_FUNCTION_GUIDE, {}));
         payload.functions.forEach((f) => {
             expect(f.usage).toContain(`${f.name}(`);
         });
@@ -451,7 +456,7 @@ describe('list_hack_functions', () => {
     test('explains the hackRequest / hackResponse calling convention', async () => {
         const { handlers } = makeHandlers();
         const controller = createProxyMcpController(handlers);
-        const payload = parsePayload(await controller.callTool(TOOL_NAMES.LIST_HACK_FUNCTIONS, {}));
+        const payload = parsePayload(await controller.callTool(TOOL_NAMES.GET_HACK_FUNCTION_GUIDE, {}));
         expect(payload.callingConvention.hackRequest).toMatch(/before the request/i);
         expect(payload.callingConvention.hackResponse).toMatch(/after the target server responds/i);
     });
@@ -464,7 +469,7 @@ describe('list_hack_functions', () => {
             }
         });
         const controller = createProxyMcpController(handlers);
-        const payload = parsePayload(await controller.callTool(TOOL_NAMES.LIST_HACK_FUNCTIONS, {}));
+        const payload = parsePayload(await controller.callTool(TOOL_NAMES.GET_HACK_FUNCTION_GUIDE, {}));
         const emptied = payload.functions.find((f) => f.name === 'overwriteRuleForPath');
         expect(emptied.usage).toBeNull();
         expect(emptied.doNotUse).toBe(true);
@@ -485,7 +490,7 @@ describe('list_hack_functions', () => {
     test('a bare-string entry has no usage, so it is flagged doNotUse', async () => {
         const { handlers } = makeHandlers({ hackFunctions: { bare: 'x=>y=>y' } });
         const controller = createProxyMcpController(handlers);
-        const payload = parsePayload(await controller.callTool(TOOL_NAMES.LIST_HACK_FUNCTIONS, {}));
+        const payload = parsePayload(await controller.callTool(TOOL_NAMES.GET_HACK_FUNCTION_GUIDE, {}));
         expect(payload.functions[0]).toMatchObject({ name: 'bare', usage: null, doNotUse: true });
         expect(payload.doNotUseFunctions).toEqual(['bare']);
     });
@@ -493,7 +498,7 @@ describe('list_hack_functions', () => {
     test('no entry ever reports usageFromFactoryDefault', async () => {
         const { handlers } = makeHandlers();
         const controller = createProxyMcpController(handlers);
-        const payload = parsePayload(await controller.callTool(TOOL_NAMES.LIST_HACK_FUNCTIONS, {}));
+        const payload = parsePayload(await controller.callTool(TOOL_NAMES.GET_HACK_FUNCTION_GUIDE, {}));
         payload.functions.forEach((f) => expect(f).not.toHaveProperty('usageFromFactoryDefault'));
         expect(payload.doNotUseFunctions).toEqual([]);
         expect(payload.usableFunctionCount).toBe(payload.functionCount);
@@ -504,7 +509,7 @@ describe('list_hack_functions', () => {
             hackFunctions: { overwriteRuleForPath: DEFAULT_CONFIG.reusableHackFunctions.overwriteRuleForPath }
         });
         const controller = createProxyMcpController(handlers);
-        const payload = parsePayload(await controller.callTool(TOOL_NAMES.LIST_HACK_FUNCTIONS, {}));
+        const payload = parsePayload(await controller.callTool(TOOL_NAMES.GET_HACK_FUNCTION_GUIDE, {}));
         expect(payload.functions.map((f) => f.name)).toEqual(['overwriteRuleForPath']);
     });
 
@@ -513,18 +518,300 @@ describe('list_hack_functions', () => {
             hackFunctions: { myOwn: ['/** mine */', 'x=>y=>y'] }
         });
         const controller = createProxyMcpController(handlers);
-        const payload = parsePayload(await controller.callTool(TOOL_NAMES.LIST_HACK_FUNCTIONS, {}));
+        const payload = parsePayload(await controller.callTool(TOOL_NAMES.GET_HACK_FUNCTION_GUIDE, {}));
         expect(payload.functions[0]).toMatchObject({ name: 'myOwn', builtIn: false, usage: '/** mine */' });
     });
 
     test('reports an empty library without erroring', async () => {
         const { handlers } = makeHandlers({ getHackFunctions: () => ({ current: {}, factory: {} }) });
         const controller = createProxyMcpController(handlers);
-        const res = await controller.callTool(TOOL_NAMES.LIST_HACK_FUNCTIONS, {});
+        const res = await controller.callTool(TOOL_NAMES.GET_HACK_FUNCTION_GUIDE, {});
         expect(res.isError).toBeFalsy();
         const payload = parsePayload(res);
         expect(payload.functionCount).toBe(0);
         expect(payload.message).toMatch(/no reusable hack functions/i);
+    });
+
+    test('"name" returns only that function, and an unknown name is an error', async () => {
+        const { handlers } = makeHandlers();
+        const controller = createProxyMcpController(handlers);
+        const payload = parsePayload(
+            await controller.callTool(TOOL_NAMES.GET_HACK_FUNCTION_GUIDE, { name: 'overwriteRuleForPath' })
+        );
+        expect(payload.functions.map((f) => f.name)).toEqual(['overwriteRuleForPath']);
+        expect(payload.filteredBy).toBe('overwriteRuleForPath');
+        const missing = await controller.callTool(TOOL_NAMES.GET_HACK_FUNCTION_GUIDE, { name: 'nope' });
+        expect(missing.isError).toBe(true);
+        expect(parsePayload(missing).error).toMatch(/not found/i);
+    });
+
+    test('documents signatures, the data model and the body contract for authoring', async () => {
+        const { handlers } = makeHandlers();
+        const controller = createProxyMcpController(handlers);
+        const { authoring } = parsePayload(await controller.callTool(TOOL_NAMES.GET_HACK_FUNCTION_GUIDE, {}));
+        expect(authoring.hackRequest.signature).toBe('(...initArgs) => (requestOptions) => requestOptions');
+        expect(authoring.hackResponse.signature).toBe('(...initArgs) => (requestOptions, response) => response');
+        expect(Object.keys(authoring.hackRequest.requestOptions)).toEqual(
+            expect.arrayContaining(['hostname', 'port', 'path', 'method', 'headers', 'protocol', 'proxyUrl', 'timeout'])
+        );
+        expect(Object.keys(authoring.hackResponse.response)).toEqual(expect.arrayContaining(['code', 'headers']));
+        expect(Object.keys(authoring.bodyContract.values)).toEqual(['string', 'null', 'undefined']);
+        expect(authoring.example.name).toMatch(/Body$/);
+        expect(authoring.shape).toMatch(/manage_hack_function/);
+    });
+
+    test('the authoring example is itself a valid hack function', async () => {
+        const { handlers, calls } = makeHandlers({ hackFunctions: {} });
+        const controller = createProxyMcpController(handlers);
+        const { authoring } = parsePayload(await controller.callTool(TOOL_NAMES.GET_HACK_FUNCTION_GUIDE, {}));
+        const res = await controller.callTool(TOOL_NAMES.MANAGE_HACK_FUNCTION, {
+            changes: [{ action: 'add', ...authoring.example }]
+        });
+        expect(res.isError).toBeFalsy();
+        expect(calls.saveHackFunctions).toHaveLength(1);
+    });
+});
+
+describe('manage_hack_function', () => {
+    const STORED = {
+        myHack: ['/** stored doc */', 'a=>requestOptions=>requestOptions;'],
+        otherHack: ['/** other doc */', 'b=>(requestOptions,response)=>response;']
+    };
+    const manage = (controller, ...changes) => controller.callTool(TOOL_NAMES.MANAGE_HACK_FUNCTION, { changes });
+    const add = (controller, change) => manage(controller, { action: 'add', name: 'newHack', ...change });
+
+    test('the description demands approval, prerequisites and a reference list', () => {
+        const { handlers } = makeHandlers();
+        const controller = createProxyMcpController(handlers);
+        const tool = controller.tools.find((t) => t.name === TOOL_NAMES.MANAGE_HACK_FUNCTION);
+        expect(tool.inputSchema.required).toEqual(['changes']);
+        expect(Object.keys(tool.inputSchema.properties)).toEqual(['changes']);
+        expect(tool.inputSchema.properties.changes.minItems).toBe(1);
+        expect(tool.inputSchema.properties.changes.maxItems).toBe(20);
+        expect(tool.inputSchema.properties.changes.items.properties.action.enum).toEqual(['add', 'edit', 'remove']);
+        expect(tool.inputSchema.properties.changes.items.required).toEqual(['action', 'name']);
+        expect(tool.description).toMatch(/never replaces the section as a\s+whole/);
+        expect(tool.description).toMatch(/EXPLICIT APPROVAL BEFORE CALLING THIS TOOL/);
+        expect(tool.description).toMatch(/full new source/);
+        expect(tool.description).toMatch(/diff against the stored one/);
+        expect(tool.description).toMatch(/list the rules that reference it/);
+        expect(tool.description).toMatch(/no undo/);
+        expect(tool.description).toMatch(/"get_hack_function_guide".*"get_configuration"/s);
+        expect(tool.description).toMatch(/PREFER EXISTING FUNCTIONS/);
+        expect(tool.description).toMatch(/changes EVERY rule that calls it/);
+        expect(tool.description).toMatch(/minified before saving/);
+    });
+
+    test('add stores the minified entry and wraps plain-text usage into a JSDoc block', async () => {
+        const { handlers, calls } = makeHandlers({ hackFunctions: { ...STORED } });
+        const controller = createProxyMcpController(handlers);
+        const res = await add(controller, {
+            usage: 'Adds a header.\n@param name header name',
+            definition: '(name) => (requestOptions) => {\n    return requestOptions;\n}'
+        });
+        expect(res.isError).toBeFalsy();
+        const expectedEntry = [
+            '/**\n * Adds a header.\n * @param name header name\n */',
+            'name=>requestOptions=>{return requestOptions};'
+        ];
+        expect(calls.saveHackFunctions).toEqual([[{ action: 'add', name: 'newHack', entry: expectedEntry }]]);
+        const payload = parsePayload(res);
+        expect(payload.ok).toBe(true);
+        expect(payload.results).toEqual([
+            expect.objectContaining({ action: 'add', name: 'newHack', entry: expectedEntry, referencedBy: [] })
+        ]);
+    });
+
+    test('several named changes are validated and saved together in one write', async () => {
+        const { handlers, calls } = makeHandlers({ hackFunctions: { ...STORED } });
+        const controller = createProxyMcpController(handlers);
+        const res = await manage(
+            controller,
+            {
+                action: 'add',
+                name: 'newHack',
+                usage: '/** n */',
+                definition: '(x) => (requestOptions) => requestOptions'
+            },
+            { action: 'edit', name: 'myHack', usage: '/** new doc */' },
+            { action: 'remove', name: 'otherHack' }
+        );
+        expect(res.isError).toBeFalsy();
+        expect(calls.saveHackFunctions).toEqual([
+            [
+                { action: 'add', name: 'newHack', entry: ['/** n */', 'x=>requestOptions=>requestOptions;'] },
+                { action: 'edit', name: 'myHack', entry: ['/** new doc */', 'a=>requestOptions=>requestOptions;'] },
+                { action: 'remove', name: 'otherHack', entry: null }
+            ]
+        ]);
+        expect(parsePayload(res).results.map((r) => `${r.action}:${r.name}`)).toEqual([
+            'add:newHack',
+            'edit:myHack',
+            'remove:otherHack'
+        ]);
+    });
+
+    test('one invalid change rejects the whole call and saves nothing', async () => {
+        const { handlers, calls } = makeHandlers({ hackFunctions: { ...STORED } });
+        const controller = createProxyMcpController(handlers);
+        const res = await manage(
+            controller,
+            { action: 'remove', name: 'otherHack' },
+            { action: 'edit', name: 'myHack', definition: '(a) => {' }
+        );
+        expect(res.isError).toBe(true);
+        expect(parsePayload(res).error).toMatch(/^changes\[1\] \("myHack"\): .*does not compile.*Nothing was saved/);
+        expect(calls.saveHackFunctions).toHaveLength(0);
+    });
+
+    test.each([
+        [{}, /"changes" is required/],
+        [{ changes: [] }, /"changes" is required/],
+        [{ changes: { action: 'remove', name: 'myHack' } }, /"changes" is required/],
+        [
+            { reusableHackFunctions: { ...STORED } },
+            /Unknown argument\(s\) "reusableHackFunctions".*cannot be replaced as a whole/
+        ],
+        [
+            { changes: [{ action: 'remove', name: 'myHack' }], reusableHackFunctions: {} },
+            /Unknown argument\(s\) "reusableHackFunctions"/
+        ],
+        [{ action: 'remove', name: 'myHack' }, /Unknown argument\(s\) "action", "name"/],
+        [
+            {
+                changes: [
+                    { action: 'edit', name: 'myHack', usage: '/** a */' },
+                    { action: 'remove', name: 'myHack' }
+                ]
+            },
+            /"myHack" appears more than once/
+        ],
+        [{ changes: ['myHack'] }, /each change must be an object/],
+        [
+            { changes: Array.from({ length: 21 }, (_, i) => ({ action: 'remove', name: `h${i}` })) },
+            /Too many changes \(21\): at most 20 per call/
+        ],
+        [{ changes: [{ action: 'remove', name: 'myHack', functions: {} }] }, /unknown key\(s\) "functions"/]
+    ])('rejects %p without saving', async (args, error) => {
+        const { handlers, calls } = makeHandlers({ hackFunctions: { ...STORED } });
+        const controller = createProxyMcpController(handlers);
+        const res = await controller.callTool(TOOL_NAMES.MANAGE_HACK_FUNCTION, args);
+        expect(res.isError).toBe(true);
+        expect(parsePayload(res).error).toMatch(error);
+        expect(calls.saveHackFunctions).toHaveLength(0);
+    });
+
+    test.each([
+        [{ name: 'myHack', usage: '/** u */', definition: 'a=>b=>b' }, /already exists/],
+        [{ usage: '/** u */' }, /requires both/],
+        [{ definition: 'a=>b=>b' }, /requires both/],
+        [{ name: '1bad', usage: '/** u */', definition: 'a=>b=>b' }, /not a valid JavaScript identifier/],
+        [{ name: '__sample', usage: '/** u */', definition: 'a=>b=>b' }, /must not start with "__"/],
+        [{ usage: '/** u */', definition: '(a) => {' }, /does not compile/],
+        [{ usage: '/** u */', definition: '42' }, /not a function/],
+        [{ usage: '/** a */ /** b */', definition: 'a=>b=>b' }, /ONE comment block/],
+        [{ usage: '/** u */', definition: 7 }, /must be strings/]
+    ])('add rejects %p without saving', async (change, error) => {
+        const { handlers, calls } = makeHandlers({ hackFunctions: { ...STORED } });
+        const controller = createProxyMcpController(handlers);
+        const res = await add(controller, change);
+        expect(res.isError).toBe(true);
+        expect(parsePayload(res).error).toMatch(error);
+        expect(calls.saveHackFunctions).toHaveLength(0);
+    });
+
+    test('edit keeps the stored definition when only usage is given, and vice versa', async () => {
+        const { handlers, calls } = makeHandlers({ hackFunctions: { ...STORED } });
+        const controller = createProxyMcpController(handlers);
+        await manage(controller, { action: 'edit', name: 'myHack', usage: '/** new doc */' });
+        await manage(controller, {
+            action: 'edit',
+            name: 'myHack',
+            definition: '(x) => (requestOptions, response) => response'
+        });
+        expect(calls.saveHackFunctions).toEqual([
+            [{ action: 'edit', name: 'myHack', entry: ['/** new doc */', 'a=>requestOptions=>requestOptions;'] }],
+            [
+                {
+                    action: 'edit',
+                    name: 'myHack',
+                    entry: ['/** stored doc */', 'x=>(requestOptions,response)=>response;']
+                }
+            ]
+        ]);
+    });
+
+    test('edit rejects an unknown function and a change with nothing to change', async () => {
+        const { handlers, calls } = makeHandlers({ hackFunctions: { ...STORED } });
+        const controller = createProxyMcpController(handlers);
+        const unknown = await manage(controller, { action: 'edit', name: 'nope', usage: '/** u */' });
+        const empty = await manage(controller, { action: 'edit', name: 'myHack' });
+        expect(parsePayload(unknown).error).toMatch(/not found/i);
+        expect(parsePayload(empty).error).toMatch(/needs "usage", "definition" or both/);
+        expect(calls.saveHackFunctions).toHaveLength(0);
+    });
+
+    test('remove passes a null entry and reports the rules that still call it', async () => {
+        const config = {
+            profile: [
+                {
+                    name: 'alpha',
+                    proxy: {
+                        httpsFixedRule: { 'a.com:443': { hackRequest: ["myHack('x')", 'other()'] } },
+                        httpFixedRule: { 'b.com:80': { hackResponse: ['myHackLonger(1)'] } }
+                    }
+                }
+            ],
+            globalSettings: {
+                profileSet: { stgTool: { httpFixedRule: { 'c.com:80': { hackResponse: ['myHack (1)'] } } } }
+            }
+        };
+        const { handlers, calls } = makeHandlers({ hackFunctions: { ...STORED }, getConfiguration: () => config });
+        const controller = createProxyMcpController(handlers);
+        const res = await manage(controller, { action: 'remove', name: 'myHack' });
+        expect(res.isError).toBeFalsy();
+        expect(calls.saveHackFunctions).toEqual([[{ action: 'remove', name: 'myHack', entry: null }]]);
+        const [result] = parsePayload(res).results;
+        expect(result.referencedBy).toEqual([
+            'profile[0] alpha > httpsFixedRule[a.com:443] hackRequest',
+            'globalSettings.profileSet[stgTool] > httpFixedRule[c.com:80] hackResponse'
+        ]);
+        expect(result.entry).toBeUndefined();
+        expect(result.message).toMatch(/still call it/);
+    });
+
+    test('remove rejects usage/definition and an unknown function', async () => {
+        const { handlers, calls } = makeHandlers({ hackFunctions: { ...STORED } });
+        const controller = createProxyMcpController(handlers);
+        const extra = await manage(controller, { action: 'remove', name: 'myHack', definition: 'a=>b=>b' });
+        const unknown = await manage(controller, { action: 'remove', name: 'x' });
+        expect(extra.isError).toBe(true);
+        expect(unknown.isError).toBe(true);
+        expect(calls.saveHackFunctions).toHaveLength(0);
+    });
+
+    test('rejects an unknown action, a missing name, and a missing save handler', async () => {
+        const { handlers, calls } = makeHandlers({ hackFunctions: { ...STORED } });
+        const controller = createProxyMcpController(handlers);
+        const badAction = await manage(controller, { action: 'rename', name: 'a' });
+        const noName = await manage(controller, { action: 'remove' });
+        expect(parsePayload(badAction).error).toMatch(/"action" must be one of/);
+        expect(parsePayload(noName).error).toMatch(/"name" is required/);
+        expect(calls.saveHackFunctions).toHaveLength(0);
+        const unwired = createProxyMcpController(makeHandlers({ saveHackFunctions: undefined }).handlers);
+        const res = await manage(unwired, { action: 'remove', name: 'myHack' });
+        expect(parsePayload(res).error).toMatch(/not available/i);
+    });
+
+    test('surfaces a save failure without claiming success', async () => {
+        const { handlers } = makeHandlers({
+            hackFunctions: { ...STORED },
+            saveHackFunctions: async () => ({ success: false, error: 'boom' })
+        });
+        const controller = createProxyMcpController(handlers);
+        const res = await manage(controller, { action: 'remove', name: 'myHack' });
+        expect(res.isError).toBe(true);
+        expect(parsePayload(res).error).toMatch(/boom.*Nothing was saved/);
     });
 });
 

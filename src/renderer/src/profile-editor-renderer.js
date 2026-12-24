@@ -4,11 +4,10 @@ import 'ace-builds/src-min-noconflict/ext-searchbox';
 import 'ace-builds/src-min-noconflict/mode-json';
 import 'ace-builds/src-min-noconflict/theme-xcode';
 import jsonWorker from 'ace-builds/src-min-noconflict/worker-json?url';
-import { config } from 'ace-builds';
 import { CONFIG_OUTDATED_MESSAGE, PROFILE_EDITOR_WINDOW_NAME } from '../../constant/constant.js';
 import { GlobalSettingsForm, ProfileForm } from './components/config-form.js';
 
-config.setModuleUrl('ace/mode/json_worker', jsonWorker);
+ace.config.setModuleUrl('ace/mode/json_worker', jsonWorker);
 
 const TAB_COUNT = 4;
 
@@ -35,6 +34,7 @@ let profileIndex = -1;
 let currentTabIndex = 0;
 let profileJson;
 let globalSettingsJson;
+let isCopyMode = false;
 
 const showSyncInfo = () => {
     messageEl.style.color = 'green';
@@ -94,11 +94,7 @@ const populateTab = (tabIndex) => {
     profileFormContainerEl.style.display = tabIndex === 0 ? 'block' : 'none';
     globalSettingsFormContainerEl.style.display = tabIndex === 2 ? 'block' : 'none';
     if (tabIndex === 0) {
-        profileForm.populate(
-            profileJson,
-            globalSettingsJson?.substitute,
-            Object.keys(globalSettingsJson?.profileSet || {})
-        );
+        profileForm.populate(profileJson, globalSettingsJson?.substitute, Object.keys(globalSettingsJson?.profileSet || {}));
         return;
     } else if (tabIndex === 1) {
         ensureEditor().setValue(JSON.stringify(profileJson, null, 2), -1);
@@ -138,11 +134,21 @@ const tabSwitchDisplay = (newTabIndex) => {
     showSyncInfo();
 };
 
-window.electronAPI.loadConfigForEditing(async ({ currentConfig, profileColors, defaultConfig, index, ruleCopied }) => {
+window.electronAPI.loadConfigForEditing(async ({ currentConfig, profileColors, defaultConfig, index, ruleCopied, copyMode }) => {
+    isCopyMode = copyMode === true;
     profileJson = getProfileByIndex(currentConfig, index) || {};
+    if (isCopyMode) {
+        profileJson = structuredClone(profileJson);
+        profileJson.name = `_COPIED_${profileJson.name ?? ''}`;
+    }
     globalSettingsJson = currentConfig?.globalSettings || {};
     const ordinal = index === 0 ? '1st' : index === 1 ? '2nd' : index === 2 ? '3rd' : index + 1 + 'th';
-    title.textContent = `Edit ${ordinal} Profile`;
+    title.textContent = `${isCopyMode ? 'Copy' : 'Edit'} ${ordinal} Profile`;
+    if (isCopyMode) {
+        // The page <title> would otherwise replace the window title set by main.
+        document.title = 'Copy Profile';
+        document.getElementById('btnMore').style.display = 'none';
+    }
     profileIndex = index;
     currentProfileColor = profileColors[index];
     if (isConfigVersionOutdated(currentConfig, defaultConfig)) {
@@ -159,11 +165,7 @@ window.electronAPI.loadConfigForEditing(async ({ currentConfig, profileColors, d
     // Default tab is 0 (current profile UI)
     editorEl.style.display = 'none';
     profileFormContainerEl.style.display = 'block';
-    profileForm.populate(
-        profileJson,
-        globalSettingsJson?.substitute,
-        Object.keys(globalSettingsJson?.profileSet || {})
-    );
+    profileForm.populate(profileJson, globalSettingsJson?.substitute, Object.keys(globalSettingsJson?.profileSet || {}));
 
     profileEditIcon.style.backgroundColor = toColorString(currentProfileColor);
 });
@@ -219,7 +221,7 @@ for (let i = 0; i < TAB_COUNT; i++) {
 }
 
 document.getElementById('btnSaveAndClose').addEventListener('click', async () => {
-    await saveAction(false);
+    await saveAction(isCopyMode);
 });
 
 document.getElementById('btnMore').addEventListener('click', async () => {

@@ -102,7 +102,7 @@ export function formatUrl(hostAndPort) {
 
 export const canWrite = (s) => s && !s.destroyed && s.writable && !s.writableEnded;
 export const safeWrite = (socket, data, logPrefix) => {
-    if (canWrite(socket)) return false;
+    if (!canWrite(socket)) return false;
     try {
         socket.write(data);
         return true;

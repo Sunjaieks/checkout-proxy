@@ -6,12 +6,11 @@ import 'ace-builds/src-min-noconflict/mode-json';
 import 'ace-builds/src-min-noconflict/theme-xcode';
 import jsWorker from 'ace-builds/src-min-noconflict/worker-javascript?url';
 import jsonWorker from 'ace-builds/src-min-noconflict/worker-json?url';
-import { config } from 'ace-builds';
 import { CONFIG_OUTDATED_MESSAGE, EDITOR_WINDOW_NAME } from '../../constant/constant.js';
 import { GlobalSettingsForm } from './components/config-form.js';
 
-config.setModuleUrl('ace/mode/json_worker', jsonWorker);
-config.setModuleUrl('ace/mode/javascript_worker', jsWorker);
+ace.config.setModuleUrl('ace/mode/json_worker', jsonWorker);
+ace.config.setModuleUrl('ace/mode/javascript_worker', jsWorker);
 
 const TAB_COUNT = 4;
 

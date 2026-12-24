@@ -1,10 +1,5 @@
 import { toColorString, escapeHtml } from '../../../util/sharedUtil';
-import {
-    MCP_DEFAULT_PORT,
-    AI_GUI_DEFAULT_PORT,
-    AI_GUI_DEFAULT_COMMAND,
-    AI_DESKTOP_HELP_HTML
-} from '../../../constant/constant';
+import { MCP_DEFAULT_PORT, AI_GUI_DEFAULT_PORT, AI_GUI_DEFAULT_COMMAND, AI_DESKTOP_HELP_HTML } from '../../../constant/constant';
 
 class ConfigForm {
     static MERGE_BEHAVIOR = `                
@@ -842,10 +837,7 @@ class ConfigForm {
                     if (!entry?.rule) return;
                     const newHost = (entry.rule.host ?? '') + '_new';
                     const newRule = entry ? entry.rule.rule : {};
-                    ruleAddFromCopy.parentElement.insertAdjacentHTML(
-                        'beforebegin',
-                        this.renderRuleCard(newHost, newRule)
-                    );
+                    ruleAddFromCopy.parentElement.insertAdjacentHTML('beforebegin', this.renderRuleCard(newHost, newRule));
                     const newCard = ruleAddFromCopy.parentElement.previousElementSibling;
                     const hostInput = newCard.querySelector('.config-form-rule-host');
                     hostInput.setSelectionRange(hostInput.value.length, hostInput.value.length);
@@ -863,9 +855,9 @@ class ConfigForm {
             ) {
                 const collapsible = collapsibleHeader.closest('.config-form-collapsible');
                 if (collapsible.classList.contains('expanded')) {
-                    Array.from(
-                        collapsibleHeader.nextElementSibling?.querySelectorAll('.config-form-rule-card') || []
-                    ).forEach((card) => card.classList.remove('expanded'));
+                    Array.from(collapsibleHeader.nextElementSibling?.querySelectorAll('.config-form-rule-card') || []).forEach(
+                        (card) => card.classList.remove('expanded')
+                    );
                 }
                 collapsible.classList.toggle('expanded');
                 return;
@@ -916,9 +908,7 @@ class ConfigForm {
             if (e.target.classList.contains('config-form-profile-select')) {
                 const value = e.target.value;
                 if (value) {
-                    const tagsEditor = e.target
-                        .closest('.config-form-field')
-                        ?.querySelector('.config-form-tags-editor');
+                    const tagsEditor = e.target.closest('.config-form-field')?.querySelector('.config-form-tags-editor');
                     if (tagsEditor) {
                         const input = tagsEditor.querySelector('.config-form-tag-input');
                         const tag = document.createElement('span');
@@ -1039,9 +1029,7 @@ export class GlobalSettingsForm extends ConfigForm {
         globalSettings.others = this.collectOthers(form);
 
         // Substitute
-        globalSettings.substitute = this.collectKvEditor(
-            form.querySelector('.config-form-kv-editor[data-path="substitute"]')
-        );
+        globalSettings.substitute = this.collectKvEditor(form.querySelector('.config-form-kv-editor[data-path="substitute"]'));
 
         // ProfileSet
         globalSettings.profileSet = this.collectProfileSetEditor(form.querySelector('.config-form-profile-sets'));

@@ -1,7 +1,8 @@
 import Store from 'electron-store';
 import { STORE_DEFAULTS } from '../constant/constant';
 
-const store = new Store.default({
+const StoreClass = Store.default ?? Store;
+const store = new StoreClass({
     name: 'checkout-proxy-store',
     defaults: STORE_DEFAULTS
 });
@@ -60,4 +61,12 @@ export function getLastActiveProfile() {
 
 export function saveLastActiveProfile(index, decided) {
     store.set('lastActiveProfile', { index, decided: decided || {} });
+}
+
+export function getEvidenceMode() {
+    return store.get('evidenceMode') ?? STORE_DEFAULTS.evidenceMode;
+}
+
+export function saveEvidenceMode(enabled) {
+    store.set('evidenceMode', enabled === true);
 }

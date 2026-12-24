@@ -1,4 +1,10 @@
-import { MCP_DEFAULT_HOST, MCP_DEFAULT_PORT, STANDARD_LIGHTNESS, STANDARD_SATURATION } from '../constant/constant';
+import {
+    EVIDENCE_HACK_FUNCTION_NAME,
+    MCP_DEFAULT_HOST,
+    MCP_DEFAULT_PORT,
+    STANDARD_LIGHTNESS,
+    STANDARD_SATURATION
+} from '../constant/constant';
 
 export const gethostUsingProxy = (profile) => profile?.proxy?.hostUsingProxy || [];
 export const gethostBypassProxy = (profile) => profile?.proxy?.hostBypassProxy || [];
@@ -26,6 +32,25 @@ export const isHttp = (url) => {
     return rawUrl.startsWith('http://') || rawUrl.startsWith('https://');
 };
 
+/**
+ * Parse an HTTP/HTTPS URL into its connection components (`protocol`, `host`, `port`, credentials).
+ * Strips surrounding brackets from IPv6 hostnames so `host` can be passed directly to `net.connect` / `net.isIP`,
+ * and fills in the default port (`'80'` for HTTP, `'443'` for HTTPS) when omitted.
+ *
+ * @param {string} url - Full URL string to parse.
+ * @returns {{ protocol: string, host: string, port: string, username: string, password: string } | null}
+ *   Parsed URL components, or `null` when `url` is empty or malformed.
+ *
+ * @example
+ * getUrlFactor('https://user:pass@api.example.com/v1')
+ * // => { protocol: 'https', host: 'api.example.com', port: '443', username: 'user', password: 'pass' }
+ *
+ * getUrlFactor('http://[::1]:8080/health')
+ * // => { protocol: 'http', host: '::1', port: '8080', username: '', password: '' }
+ *
+ * getUrlFactor('not-a-valid-url')
+ * // => null
+ */
 export const getUrlFactor = (url) => {
     try {
         if (!url) return null;
@@ -33,7 +58,7 @@ export const getUrlFactor = (url) => {
         if (!urlObj.hostname || !urlObj.protocol) return null;
         return {
             protocol: urlObj.protocol.slice(0, -1),
-            host: urlObj.hostname,
+            host: urlObj.hostname.replace(/^\[|\]$/g, ''),
             port: urlObj.port || (urlObj.protocol === 'https:' ? '443' : '80'),
             username: urlObj.username,
             password: urlObj.password
@@ -42,9 +67,56 @@ export const getUrlFactor = (url) => {
         return null;
     }
 };
-export const isMatchWildcardRule = (host, port, hostRule, portRule) => {
-    if (!host || !hostRule) return false;
-    if (portRule && String(port) !== String(portRule)) return false;
+
+/**
+ * Split a fixed-rule key into `[hostRule, portRule]`, safely handling bracketed IPv6 literals
+ * without confusing the colons inside an IPv6 address for a port separator.
+ *
+ * @param {string} key - Rule key from `httpFixedRule` or `httpsFixedRule`.
+ * @returns {[string, string | undefined]} Tuple of `[unbracketedHost, portOrUndefined]`.
+ *
+ * @example
+ * splitRuleHostPort('*.example.com:443') // => ['*.example.com', '443']
+ * splitRuleHostPort('example.com')       // => ['example.com', undefined]
+ * splitRuleHostPort('[::1]:8080')        // => ['::1', '8080']
+ * splitRuleHostPort('[2001:db8::1]')     // => ['2001:db8::1', undefined]
+ * splitRuleHostPort('')                  // => ['', undefined]
+ */
+export const splitRuleHostPort = (key) => {
+    if (!key) return ['', undefined];
+    if (key.startsWith('[')) {
+        const closeIdx = key.indexOf(']');
+        if (closeIdx > 0) {
+            const hostRule = key.slice(1, closeIdx);
+            const portRule = key[closeIdx + 1] === ':' ? key.slice(closeIdx + 2) : undefined;
+            return [hostRule, portRule];
+        }
+    }
+    const colonIdx = key.indexOf(':');
+    if (colonIdx === -1) return [key, undefined];
+    return [key.slice(0, colonIdx), key.slice(colonIdx + 1)];
+};
+
+/**
+ * Compile a host wildcard pattern (supporting leading `*` and/or trailing `*`) into a numeric
+ * match mode and stripped substring so hot-path request routing avoids repeated string slicing.
+ *
+ * Modes:
+ * - `0`: exact match (`host === sub`)
+ * - `1`: suffix match (`host.endsWith(sub)`, from leading `*`)
+ * - `2`: prefix match (`host.startsWith(sub)`, from trailing `*`)
+ * - `3`: substring match (`host.includes(sub)`, from `*...*`)
+ *
+ * @param {string} hostRule - Host pattern from rule key or proxy host list.
+ * @returns {{ mode: 0 | 1 | 2 | 3, sub: string }} Compiled pattern descriptor.
+ *
+ * @example
+ * compileWildcardPattern('api.example.com') // => { mode: 0, sub: 'api.example.com' }
+ * compileWildcardPattern('*.example.com')   // => { mode: 1, sub: '.example.com' }
+ * compileWildcardPattern('api.*')           // => { mode: 2, sub: 'api.' }
+ * compileWildcardPattern('*internal*')      // => { mode: 3, sub: 'internal' }
+ */
+const compileWildcardPattern = (hostRule) => {
     let sub = hostRule;
     let matchEnd = false;
     let matchStart = false;
@@ -56,21 +128,228 @@ export const isMatchWildcardRule = (host, port, hostRule, portRule) => {
         sub = sub.slice(0, -1);
         matchStart = true;
     }
-    if (matchEnd && matchStart) {
-        return host.includes(sub);
-    } else if (matchEnd) {
-        return host.endsWith(sub);
-    } else if (matchStart) {
-        return host.startsWith(sub);
-    }
-    return host === sub;
+    const mode = matchEnd && matchStart ? 3 : matchEnd ? 1 : matchStart ? 2 : 0;
+    return { mode, sub };
+};
+
+/**
+ * Test a hostname against a descriptor produced by {@link compileWildcardPattern}.
+ *
+ * @param {string} host - Target hostname (unbracketed, e.g. `'app.example.com'` or `'::1'`).
+ * @param {0 | 1 | 2 | 3} mode - Match mode (`0` exact, `1` endsWith, `2` startsWith, `3` includes).
+ * @param {string} sub - Stripped pattern literal.
+ * @returns {boolean} `true` if `host` satisfies the pattern, otherwise `false`.
+ *
+ * @example
+ * matchCompiledPattern('a.example.com', 1, '.example.com') // => true
+ * matchCompiledPattern('example.com',   1, '.example.com') // => false
+ * matchCompiledPattern('api.local',     2, 'api.')         // => true
+ * matchCompiledPattern('my-corp-svc',   3, 'corp')         // => true
+ */
+const matchCompiledPattern = (host, mode, sub) => {
+    if (mode === 0) return host === sub;
+    if (mode === 1) return host.endsWith(sub);
+    if (mode === 2) return host.startsWith(sub);
+    return host.includes(sub);
+};
+
+export const isMatchWildcardRule = (host, port, hostRule, portRule) => {
+    if (!host || !hostRule) return false;
+    if (portRule && String(port) !== String(portRule)) return false;
+    const { mode, sub } = compileWildcardPattern(hostRule);
+    return matchCompiledPattern(host, mode, sub);
 };
 export const getWildcardRule = (ruleObj, host, port) => {
     if (!ruleObj || !host) return undefined;
-    return Object.entries(ruleObj).find(([key, rule]) => {
-        const [hostRule, portRule] = key.split(':');
+    return Object.entries(ruleObj).find(([key]) => {
+        const [hostRule, portRule] = splitRuleHostPort(key);
         return isMatchWildcardRule(host, port, hostRule, portRule);
     })?.[1];
+};
+
+/**
+ * Partition a fixed-rule map (`httpFixedRule` or `httpsFixedRule`) into:
+ * - `exact`: O(1) `Map` keyed by `"host:port"` for concrete host+port rules (no `*` and explicit port),
+ * - `wildcards`: ordered list of wildcard or port-less rules evaluated in declaration order,
+ * while pre-computing `getUrlFactor(rule.target)` once per rule.
+ *
+ * @param {Record<string, { target?: string, [key: string]: any }> | undefined} ruleObj - Raw fixed-rule object.
+ * @returns {{
+ *   exact: Map<string, { rule: object, urlFactor: ReturnType<typeof getUrlFactor> }>,
+ *   wildcards: Array<{ portRule: string | null, mode: 0 | 1 | 2 | 3, sub: string, entry: { rule: object, urlFactor: ReturnType<typeof getUrlFactor> } }>
+ * }} Compiled lookup bucket.
+ *
+ * @example
+ * const bucket = compileFixedRuleBucket({
+ *     'api.test:80':   { target: 'http://127.0.0.1:3000' },
+ *     '[::1]:8080':    { target: 'http://[::1]:18080' },
+ *     '*.sub.test:80': { target: 'http://127.0.0.1:4000' }
+ * });
+ * bucket.exact.get('api.test:80')
+ * // => { rule: { target: 'http://127.0.0.1:3000' }, urlFactor: { protocol: 'http', host: '127.0.0.1', port: '3000', username: '', password: '' } }
+ * bucket.exact.get('::1:8080')
+ * // => { rule: { target: 'http://[::1]:18080' }, urlFactor: { protocol: 'http', host: '::1', port: '18080', username: '', password: '' } }
+ * bucket.wildcards
+ * // => [{ portRule: '80', mode: 1, sub: '.sub.test', entry: { rule: { target: 'http://127.0.0.1:4000' }, urlFactor: { ... } } }]
+ */
+const compileFixedRuleBucket = (ruleObj) => {
+    const exact = new Map();
+    const wildcards = [];
+    if (!ruleObj || typeof ruleObj !== 'object') {
+        return { exact, wildcards };
+    }
+    for (const [key, rule] of Object.entries(ruleObj)) {
+        const [hostRule, portRule] = splitRuleHostPort(key);
+        if (!hostRule) continue;
+        const entry = { rule, urlFactor: getUrlFactor(rule?.target) };
+        const hasWildcard = hostRule.includes('*') || !portRule;
+        if (!hasWildcard) {
+            const normalizedKey = `${hostRule}:${portRule}`;
+            if (!exact.has(normalizedKey)) {
+                exact.set(normalizedKey, entry);
+            }
+        } else {
+            const { mode, sub } = compileWildcardPattern(hostRule);
+            wildcards.push({ portRule: portRule ? String(portRule) : null, mode, sub, entry });
+        }
+    }
+    return { exact, wildcards };
+};
+
+/**
+ * Compile a list of host patterns (`hostUsingProxy` or `hostBypassProxy`) into a fast predicate
+ * backed by an O(1) `Set` for exact hosts and pre-compiled descriptors for wildcard entries.
+ * Bracketed IPv6 entries such as `"[::1]"` are normalized to `"::1"`.
+ *
+ * @param {string[] | undefined} list - Array of host strings / wildcard patterns.
+ * @returns {(hostname: string) => boolean} Matcher returning `true` when `hostname` matches any entry.
+ *
+ * @example
+ * const matches = compileHostList(['localhost', '[::1]', '*.corp.internal']);
+ * matches('localhost')         // => true
+ * matches('::1')               // => true
+ * matches('git.corp.internal') // => true
+ * matches('example.com')       // => false
+ * matches('')                  // => false
+ */
+const compileHostList = (list) => {
+    const exact = new Set();
+    const wildcards = [];
+    if (Array.isArray(list)) {
+        for (const item of list) {
+            if (!item || typeof item !== 'string') continue;
+            const normalized = item.replace(/^\[|\]$/g, '');
+            if (!normalized) continue;
+            if (!normalized.includes('*')) {
+                exact.add(normalized);
+            } else {
+                wildcards.push(compileWildcardPattern(normalized));
+            }
+        }
+    }
+    return (hostname) => {
+        if (!hostname) return false;
+        if (exact.has(hostname)) return true;
+        for (let i = 0; i < wildcards.length; i++) {
+            const p = wildcards[i];
+            if (matchCompiledPattern(hostname, p.mode, p.sub)) return true;
+        }
+        return false;
+    };
+};
+
+const compiledProfileCache = new WeakMap();
+
+/**
+ * Pre-compile a profile's HTTP/HTTPS fixed rules, wildcard matchers, target URL factors,
+ * and `hostUsingProxy` / `hostBypassProxy` matchers once per profile configuration.
+ *
+ * Results are cached in a `WeakMap` keyed by `profile` (and invalidated automatically if any of
+ * the underlying rule/list object references on `profile.proxy` are replaced), so `profile`
+ * carries zero extra enumerable properties when serialized to JSON or sent over IPC.
+ *
+ * @param {object | null | undefined} profile - Active proxy profile object (`{ name, proxy: { ... } }`).
+ * @returns {{
+ *   httpRef: object | undefined,
+ *   httpsRef: object | undefined,
+ *   usingRef: string[] | undefined,
+ *   bypassRef: string[] | undefined,
+ *   matchHttpRule: (host: string, port: string | number) => { rule: object, urlFactor: ReturnType<typeof getUrlFactor> } | null,
+ *   matchHttpsRule: (host: string, port: string | number) => { rule: object, urlFactor: ReturnType<typeof getUrlFactor> } | null,
+ *   isUsingProxy: (host: string) => boolean
+ * } | null} Compiled routing helpers, or `null` if `profile` is not an object.
+ *
+ * @example
+ * const routing = compileProfileRouting({
+ *     name: 'dev',
+ *     proxy: {
+ *         hostUsingProxy: ['*.corp.internal'],
+ *         hostBypassProxy: ['direct.corp.internal'],
+ *         httpFixedRule: {
+ *             '*.api.test:80': { target: 'http://127.0.0.1:3000' }
+ *         },
+ *         httpsFixedRule: {
+ *             'secure.test:443': { target: 'https://127.0.0.1:8443' }
+ *         }
+ *     }
+ * });
+ *
+ * routing.matchHttpRule('v1.api.test', 80)
+ * // => {
+ * //   rule: { target: 'http://127.0.0.1:3000' },
+ * //   urlFactor: { protocol: 'http', host: '127.0.0.1', port: '3000', username: '', password: '' }
+ * // }
+ *
+ * routing.matchHttpsRule('unknown.test', 443)
+ * // => null
+ *
+ * routing.isUsingProxy('app.corp.internal')    // => true  (matches hostUsingProxy)
+ * routing.isUsingProxy('direct.corp.internal') // => false (excluded by hostBypassProxy)
+ * routing.isUsingProxy('public.example.com')   // => false
+ *
+ * compileProfileRouting(null)                  // => null
+ */
+export const compileProfileRouting = (profile) => {
+    if (!profile || typeof profile !== 'object') return null;
+    const proxy = profile.proxy;
+    const cached = compiledProfileCache.get(profile);
+    if (
+        cached &&
+        cached.httpRef === proxy?.httpFixedRule &&
+        cached.httpsRef === proxy?.httpsFixedRule &&
+        cached.usingRef === proxy?.hostUsingProxy &&
+        cached.bypassRef === proxy?.hostBypassProxy
+    ) {
+        return cached;
+    }
+    const httpBucket = compileFixedRuleBucket(proxy?.httpFixedRule);
+    const httpsBucket = compileFixedRuleBucket(proxy?.httpsFixedRule);
+    const matchUsingProxy = compileHostList(proxy?.hostUsingProxy);
+    const matchBypassProxy = compileHostList(proxy?.hostBypassProxy);
+    const lookupRule = (bucket, host, port) => {
+        if (!host) return null;
+        const portStr = String(port);
+        const exactHit = bucket.exact.get(`${host}:${portStr}`);
+        if (exactHit) return exactHit;
+        const list = bucket.wildcards;
+        for (let i = 0; i < list.length; i++) {
+            const w = list[i];
+            if (w.portRule && w.portRule !== portStr) continue;
+            if (matchCompiledPattern(host, w.mode, w.sub)) return w.entry;
+        }
+        return null;
+    };
+    const compiled = {
+        httpRef: proxy?.httpFixedRule,
+        httpsRef: proxy?.httpsFixedRule,
+        usingRef: proxy?.hostUsingProxy,
+        bypassRef: proxy?.hostBypassProxy,
+        matchHttpRule: (host, port) => lookupRule(httpBucket, host, port),
+        matchHttpsRule: (host, port) => lookupRule(httpsBucket, host, port),
+        isUsingProxy: (host) => matchUsingProxy(host) && !matchBypassProxy(host)
+    };
+    compiledProfileCache.set(profile, compiled);
+    return compiled;
 };
 export const getProfileByIndex = (config, index) => config?.profile?.[index];
 export const inHostUsingProxy = (profile, hostname) =>
@@ -83,10 +362,7 @@ export const isConfigVersionOutdated = (currentConfig, defaultConfig) =>
     Number.isInteger(defaultConfig.configVersion) &&
     (!Number.isInteger(currentConfig?.configVersion) || currentConfig.configVersion < defaultConfig.configVersion);
 export const isPortInvalid = (config) =>
-    !config.appPort ||
-    !Array.isArray(config.appPort) ||
-    config.appPort.length < 1 ||
-    !Number.isInteger(config.appPort[0]);
+    !config.appPort || !Array.isArray(config.appPort) || config.appPort.length < 1 || !Number.isInteger(config.appPort[0]);
 export const hashStringSegment = (str) => {
     let hash = 0;
     for (let i = 0; i < str.length; i++) {
@@ -119,9 +395,30 @@ export const getReusableHackFunctions = (reusableHackFunctions) =>
         if (key?.trim() && v) acc[key] = createReusableFunction(v);
         return acc;
     }, Object.create(null));
+// A hack function whose name ends with BODY_HACK_NAME_SUFFIX may change the body: the proxy then
+// reads the whole body before running the hack chain. Any other hack function streams the body.
+export const BODY_HACK_NAME_SUFFIX = 'Body';
+export const WITH_BODY_HACK = Symbol.for('checkout-proxy.withBodyHack');
+export const hackFunctionName = (entry) => /^\s*([A-Za-z_$][\w$]*)/.exec(entry ?? '')?.[1] ?? '';
+// `when` is true, or a predicate on the original headers deciding whether this call needs the body.
+export const markWithBodyHack = (fn, when = true) => {
+    if (typeof fn !== 'function') return fn;
+    const marked = (...args) => fn(...args);
+    marked[WITH_BODY_HACK] = when;
+    return marked;
+};
+// Marks a rule's own call of the Evidence Mode toolbar, so Evidence Mode does not add it a second time.
+export const EVIDENCE_TOOLBAR_HACK = Symbol.for('checkout-proxy.evidenceToolbarHack');
 export const createHackFunction = (fEnv, functionStrings, fallback = (arg) => arg) =>
     Array.isArray(functionStrings)
-        ? functionStrings.map((f) => (f?.trim() ? new Function('return this.' + f.trim()).call(fEnv) : fallback))
+        ? functionStrings.map((f) => {
+              if (!f?.trim()) return fallback;
+              const fn = new Function('return this.' + f.trim()).call(fEnv);
+              const name = hackFunctionName(f);
+              const hack = name.endsWith(BODY_HACK_NAME_SUFFIX) ? markWithBodyHack(fn) : fn;
+              if (name === EVIDENCE_HACK_FUNCTION_NAME && typeof hack === 'function') hack[EVIDENCE_TOOLBAR_HACK] = true;
+              return hack;
+          })
         : [];
 export const createReusableFunction = (functionString) => Function.call(null, 'return ' + functionString)();
 export const checkConfig = (config) => {
@@ -191,23 +488,12 @@ export const checkAiSettings = (ai) => {
     if ('mcpPort' in ai && ai.mcpPort !== undefined && ai.mcpPort !== null && !isPortValid(ai.mcpPort)) {
         throw new Error('Invalid ai.mcpPort. Must be an integer between 1 and 65535.');
     }
-    if (
-        'guiCommand' in ai &&
-        ai.guiCommand !== undefined &&
-        ai.guiCommand !== null &&
-        typeof ai.guiCommand !== 'string'
-    ) {
+    if ('guiCommand' in ai && ai.guiCommand !== undefined && ai.guiCommand !== null && typeof ai.guiCommand !== 'string') {
         throw new Error('Invalid ai.guiCommand. Must be a string.');
     }
     // guiPort may be left empty (''/undefined/null) to mean "AI Desktop not configured".
     // When set it is the plain port (1-65535) that AI Desktop serves on / the window loads.
-    if (
-        'guiPort' in ai &&
-        ai.guiPort !== undefined &&
-        ai.guiPort !== null &&
-        ai.guiPort !== '' &&
-        !isPortValid(ai.guiPort)
-    ) {
+    if ('guiPort' in ai && ai.guiPort !== undefined && ai.guiPort !== null && ai.guiPort !== '' && !isPortValid(ai.guiPort)) {
         throw new Error('Invalid ai.guiPort. Must be an integer between 1 and 65535.');
     }
     return ai;
@@ -260,14 +546,36 @@ export const getAiGuiSettings = (config) => {
     };
 };
 
+/**
+ * Find the actual property key on a headers object matching `headerKey` case-insensitively.
+ * Uses an O(1) `hasOwnProperty` fast-path for exact and lowercase keys (standard on Node's
+ * `IncomingMessage.headers`) before falling back to a full key scan for mixed-case objects.
+ *
+ * Note: returns the **matched key name** (not the header value) so callers can read, overwrite,
+ * or delete the exact property on `responseHeaders`.
+ *
+ * @param {Record<string, any> | null | undefined} responseHeaders - Headers map to search.
+ * @param {string} headerKey - Header name to look up (any casing).
+ * @returns {string | undefined} The existing property key in `responseHeaders`, or `undefined` if absent.
+ *
+ * @example
+ * const headers = { 'content-type': 'application/json', 'X-Custom-Token': 'abc' };
+ * findHeaderWithIgnoreCase(headers, 'Content-Type')   // => 'content-type'
+ * findHeaderWithIgnoreCase(headers, 'x-custom-token') // => 'X-Custom-Token'
+ * findHeaderWithIgnoreCase(headers, 'Authorization')  // => undefined
+ * findHeaderWithIgnoreCase(null, 'Content-Type')      // => undefined
+ */
 export const findHeaderWithIgnoreCase = (responseHeaders, headerKey) => {
     if (!headerKey || !responseHeaders) return undefined;
-    return Object.keys(responseHeaders).find((key) => key.toLowerCase() === headerKey.toLowerCase());
+    if (Object.prototype.hasOwnProperty.call(responseHeaders, headerKey)) return headerKey;
+    const lower = headerKey.toLowerCase();
+    if (lower !== headerKey && Object.prototype.hasOwnProperty.call(responseHeaders, lower)) return lower;
+    return Object.keys(responseHeaders).find((key) => key.toLowerCase() === lower);
 };
 
 export const removeHeaderWithIgnoreCase = (responseHeaders, headerKey) => {
-    if (!headerKey) return;
-    const actuallyKey = Object.keys(responseHeaders).find((key) => key.toLowerCase() === headerKey.toLowerCase());
+    if (!headerKey || !responseHeaders) return;
+    const actuallyKey = findHeaderWithIgnoreCase(responseHeaders, headerKey);
     if (typeof actuallyKey !== 'undefined') delete responseHeaders[actuallyKey];
 };
 
@@ -283,14 +591,7 @@ export const stripHopByHopHeaders = (headers, { preserve = [] } = {}) => {
     if (!headers) return;
     const preserveSet = new Set((preserve || []).map((h) => String(h).toLowerCase()));
 
-    const baseHopByHop = [
-        'connection',
-        'keep-alive',
-        'proxy-connection',
-        'proxy-authenticate',
-        'proxy-authorization',
-        'upgrade'
-    ];
+    const baseHopByHop = ['connection', 'keep-alive', 'proxy-connection', 'proxy-authenticate', 'proxy-authorization', 'upgrade'];
 
     // Remove Connection itself but also remove all header fields it nominates.
     const connectionKey = findHeaderWithIgnoreCase(headers, 'connection');
@@ -345,4 +646,22 @@ export const waitFor = (predicate, { interval = 10, timeout = 100 } = {}) => {
         };
         tick();
     });
+};
+export const profileMoveTarget = (index, step, length) =>
+    length >= 2 && Number.isInteger(index) && index >= 0 && index < length && (step === 1 || step === -1)
+        ? (index + step + length) % length
+        : -1;
+export const movedIndex = (i, from, to) => {
+    if (i === from) return to;
+    if (from < i && i <= to) return i - 1;
+    if (to <= i && i < from) return i + 1;
+    return i;
+};
+// Index of the profile named `name` that was at `index` when an operation was queued: the same
+// index while it is still there, its new index after a move, -2 (invalid) after it was removed.
+export const resolveProfileIndex = (profiles, index, name) => {
+    if (!Number.isInteger(index) || index < 0 || name === undefined) return index;
+    if (profiles?.[index]?.name === name) return index;
+    const found = (profiles ?? []).findIndex((profile) => profile?.name === name);
+    return found >= 0 ? found : -2;
 };

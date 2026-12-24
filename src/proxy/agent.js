@@ -1,105 +1,22 @@
-// refine from "proxy-agent": "^6.5.0"
-// Extended with SOCKS support and HTTP/2 session management
-// HTTP/2 Agent inspired by http2-wrapper (szmarczak/http2-wrapper)
+// Upstream proxy agents:
+//  - CustomHttpProxyAgent  (extends http.Agent)  : plain-HTTP targets via http:// or https:// proxy
+//  - CustomHttpsProxyAgent (extends https.Agent) : HTTPS targets via http:// or https:// proxy
+//  - CustomMixedAgent      (extends http.Agent)  : HTTP and HTTPS targets via SOCKS4/4a/5/5h proxy
 import http from 'node:http';
 import net from 'node:net';
 import { Agent as HttpsAgent } from 'node:https';
 import { URL } from 'node:url';
-import { once } from 'node:events';
 import tls from 'node:tls';
 import dns from 'node:dns';
-import assert from 'node:assert';
 import { logError, safeDestroy } from '../util/nodeUtil.js';
 import { SocksClient } from 'socks';
 
 const INTERNAL = Symbol('AgentBaseInternalState');
 
-/**
- * Parse a CONNECT-style proxy response from a raw socket.
- * (Public so it can be reused by the HTTP/2 tunnel helper.)
- */
-function parseProxyResponse(socket) {
-    return new Promise((resolve, reject) => {
-        let buffersLength = 0;
-        const buffers = [];
-
-        function read() {
-            const b = socket.read();
-            if (b) ondata(b);
-            else socket.once('readable', read);
-        }
-
-        function cleanup() {
-            socket.removeListener('end', onend);
-            socket.removeListener('error', onerror);
-            socket.removeListener('readable', read);
-        }
-
-        function onend() {
-            cleanup();
-            reject(new Error('Proxy connection ended before receiving CONNECT response'));
-        }
-
-        function onerror(err) {
-            cleanup();
-            reject(err);
-        }
-
-        function ondata(b) {
-            buffers.push(b);
-            buffersLength += b.length;
-
-            const buffered = Buffer.concat(buffers, buffersLength);
-            const endOfHeaders = buffered.indexOf('\r\n\r\n');
-
-            if (endOfHeaders === -1) {
-                read();
-                return;
-            }
-
-            const headerParts = buffered.slice(0, endOfHeaders).toString('ascii').split('\r\n');
-            const firstLine = headerParts.shift();
-            if (!firstLine) {
-                safeDestroy(socket, null, '[CustomHttpAgent]', true);
-                return reject(new Error('No header received from proxy CONNECT response'));
-            }
-            const firstLineParts = firstLine.split(' ');
-            const statusCode = +firstLineParts[1];
-            const statusText = firstLineParts.slice(2).join(' ');
-            const headers = {};
-            for (const header of headerParts) {
-                if (!header) continue;
-                const firstColon = header.indexOf(':');
-                if (firstColon === -1) {
-                    safeDestroy(socket, null, '[CustomHttpAgent]', true);
-                    return reject(new Error(`Invalid header from proxy CONNECT response: "${header}"`));
-                }
-                const key = header.slice(0, firstColon).toLowerCase();
-                const value = header.slice(firstColon + 1).trimStart();
-                const current = headers[key];
-                if (typeof current === 'string') {
-                    headers[key] = [current, value];
-                } else if (Array.isArray(current)) {
-                    current.push(value);
-                } else {
-                    headers[key] = value;
-                }
-            }
-            cleanup();
-            resolve({
-                connect: { statusCode, statusText, headers },
-                buffered
-            });
-        }
-
-        socket.on('error', onerror);
-        socket.on('end', onend);
-        read();
-    });
-}
-
 function createFakeSocket() {
-    return new net.Socket({ writable: false });
+    const s = new net.Socket({ writable: false });
+    s.__isFake = true;
+    return s;
 }
 
 function setServernameFromNonIpHost(options) {
@@ -133,8 +50,7 @@ export function isSocksProxy(proxyUrl) {
  *  - socks:   type 5, proxy-side DNS          (alias for socks5h)
  */
 function parseSocksProtocol(protocol) {
-    const p = protocol;
-    switch (p) {
+    switch (protocol) {
         case 'socks4':
             return { type: 4, shouldLookup: true };
         case 'socks4a':
@@ -168,18 +84,6 @@ function dnsLookupAsync(host, lookupFn) {
  * Establish a SOCKS connection to the destination through the given proxy.
  * Handles protocol type, DNS lookup, authentication, and timeout —
  * matching the behaviour of the reference `socks-proxy-agent` package.
- *
- * @param {object} params
- * @param {string} params.proxyHost      - SOCKS proxy hostname
- * @param {number|string} params.proxyPort - SOCKS proxy port
- * @param {string} params.proxyProtocol  - e.g. 'socks5', 'socks5h', 'socks4', 'socks4a'
- * @param {string} [params.userId]       - Decoded username for SOCKS auth
- * @param {string} [params.password]     - Decoded password for SOCKS auth
- * @param {string} params.destHost       - Target hostname or IP
- * @param {number|string} params.destPort - Target port
- * @param {number} [params.timeout]      - Connection timeout in ms
- * @param {Function} [params.lookup]     - Custom DNS lookup function
- * @returns {Promise<net.Socket>}
  */
 async function socksConnect({
     proxyHost,
@@ -191,14 +95,30 @@ async function socksConnect({
     destPort,
     timeout,
     lookup,
-    socketOptions
+    socketOptions,
+    onCancelRegister
 }) {
     const { type, shouldLookup } = parseSocksProtocol(proxyProtocol);
+    let cancelled = false;
+    let socksClient = null;
+    onCancelRegister?.(() => {
+        cancelled = true;
+        if (socksClient) {
+            try {
+                socksClient.closeSocket('SOCKS connection cancelled');
+            } catch {
+                safeDestroy(socksClient.socket, null, '[SocksAgent]', true);
+            }
+        }
+    });
 
     // Client-side DNS resolution when required by the protocol variant.
     let host = destHost;
     if (shouldLookup && host && net.isIP(host) === 0) {
         host = await dnsLookupAsync(host, lookup);
+        if (cancelled) {
+            throw new Error('SOCKS connection cancelled');
+        }
     }
 
     const proxy = {
@@ -213,17 +133,42 @@ async function socksConnect({
         Object.defineProperty(proxy, 'password', { value: password, enumerable: false });
     }
 
+    const resolvedSocketOptions = typeof lookup === 'function' ? { ...socketOptions, lookup } : (socketOptions ?? undefined);
     const socksOpts = {
         proxy,
         command: 'connect',
         destination: { host, port: Number(destPort) },
-        socket_options: socketOptions ?? undefined
+        socket_options: resolvedSocketOptions
     };
     if (timeout != null && timeout > 0) {
         socksOpts.timeout = timeout;
     }
 
-    const { socket } = await SocksClient.createConnection(socksOpts);
+    if (cancelled) {
+        throw new Error('SOCKS connection cancelled');
+    }
+
+    const { socket } = await new Promise((resolve, reject) => {
+        try {
+            socksClient = new SocksClient(socksOpts);
+            socksClient.once('established', (info) => {
+                socksClient.removeAllListeners();
+                resolve(info);
+            });
+            socksClient.once('error', (err) => {
+                socksClient.removeAllListeners();
+                reject(err);
+            });
+            socksClient.connect();
+        } catch (err) {
+            reject(err);
+        }
+    });
+
+    if (cancelled) {
+        safeDestroy(socket, null, '[SocksAgent]', true);
+        throw new Error('SOCKS connection cancelled');
+    }
 
     // Mirror the timeout behaviour from socks-proxy-agent:
     // keep the timeout on the connected socket so idle connections are reaped.
@@ -235,33 +180,41 @@ async function socksConnect({
     return socket;
 }
 
-/** Clear ALPN and TLS session caches. */
+/**
+ * SOCKS proxy agent for HTTP and HTTPS targets (kept under `CustomMixedAgent`
+ * for compatibility with existing callers and tests).
+ */
 export class CustomMixedAgent extends http.Agent {
     proxyUsername;
     proxyPassword;
     proxyProtocol;
-    isSocks;
     socketOptions;
     proxyUrl;
+    _pendingCancels = new Set();
+    _destroyed = false;
 
     constructor(protocol, proxy, opts) {
         super(opts);
         this[INTERNAL] = { protocol };
         this.connectOpts = {
-            ALPNProtocols: ['http/1.1'],
             host: proxy.host,
-            port: proxy.port,
-            rejectUnauthorized: false
+            port: proxy.port
         };
         this.proxyUsername = proxy.username;
         this.proxyPassword = proxy.password;
         this.proxyProtocol = proxy.protocol;
         this.proxyUrl = proxy.href;
-        this.isSocks = proxy.isSocks;
         this.socketOptions = opts?.socketOptions ?? null;
     }
 
     destroy(err) {
+        this._destroyed = true;
+        for (const cancel of this._pendingCancels) {
+            try {
+                cancel();
+            } catch {}
+        }
+        this._pendingCancels.clear();
         return super.destroy(err);
     }
 
@@ -271,26 +224,16 @@ export class CustomMixedAgent extends http.Agent {
 
     // In order to support async signatures in `connect()` and Node's native
     // connection pooling in `http.Agent`, the array of sockets for each origin
-    // has to be updated synchronously. This is so the length of the array is
-    // accurate when `addRequest()` is next called. We achieve this by creating a
-    // fake socket and adding it to `sockets[origin]` and incrementing
-    // `totalSocketCount`.
+    // has to be updated synchronously when `maxSockets` / `maxTotalSockets` is finite.
     incrementSockets(name) {
-        // If `maxSockets` and `maxTotalSockets` are both Infinity then there is no
-        // need to create a fake socket because Node.js native connection pooling
-        // will never be invoked.
         if (this.maxSockets === Infinity && this.maxTotalSockets === Infinity) {
             return null;
         }
-        // All instances of `sockets` are expected TypeScript errors. The
-        // alternative is to add it as a private property of this class but that
-        // will break TypeScript subclassing.
         if (!this.sockets[name]) {
             this.sockets[name] = [];
         }
         const fakeSocket = createFakeSocket();
         this.sockets[name].push(fakeSocket);
-
         this.totalSocketCount++;
         return fakeSocket;
     }
@@ -300,6 +243,7 @@ export class CustomMixedAgent extends http.Agent {
         if (!socket || !socketsArr) return;
         if (socketsArr.length < 1) {
             delete this.sockets[name];
+            return;
         }
         const index = socketsArr.indexOf(socket);
         if (index !== -1) {
@@ -316,8 +260,6 @@ export class CustomMixedAgent extends http.Agent {
         }
     }
 
-    // In order to properly update the socket pool, we need to call `getName()` on
-    // the core `https.Agent` if it is a secureEndpoint.
     getName(options) {
         if (this.isSecureEndpoint()) {
             return HttpsAgent.prototype.getName.call(this, options);
@@ -325,56 +267,27 @@ export class CustomMixedAgent extends http.Agent {
         return super.getName(options);
     }
 
-    addRequest(...args) {
-        const [req, opts] = args;
-        // For HTTP proxies the request must use an absolute-URI and carry
-        // Proxy-* headers.  SOCKS tunnels are transparent — skip.
-        if (!this.isSecureEndpoint() && !this.isSocks) {
-            req._header = null;
-            this.setRequestProps(...args);
-        }
-        super.addRequest(...args);
-    }
-
-    setRequestProps(...args) {
-        const [req, opts] = args;
-        if (!this.isSecureEndpoint()) {
-            const protocol = this[INTERNAL].protocol;
-            // The absolute-URI's authority must be the real connection target
-            // (opts.host/opts.hostname) — it tells the upstream proxy where to actually
-            // connect. Using the request's own `Host` header here would silently route
-            // to whatever host that header names whenever it differs from the target,
-            // e.g. when the caller sets `Host` explicitly (keepHostHeader-style use).
-            const hostname = opts.host || opts.hostname || 'localhost';
-            const base = `${protocol}//${hostname}`;
-            const url = new URL(req.path, base);
-            if (opts.port !== 80) {
-                url.port = String(opts.port);
-            }
-
-            // Change the `http.ClientRequest` instance's "path" field
-            // to the absolute path of the URL that will be requested.
-            req.path = String(url);
-
-            const headers = {};
-            if (this.proxyUsername || this.proxyPassword) {
-                const auth = `${decodeURIComponent(this.proxyUsername ?? '')}:${decodeURIComponent(this.proxyPassword ?? '')}`;
-                headers['Proxy-Authorization'] = `Basic ${Buffer.from(auth).toString('base64')}`;
-            }
-            headers['Proxy-Connection'] = this.keepAlive ? 'Keep-Alive' : 'close';
-            for (const name of Object.keys(headers)) {
-                const value = headers[name];
-                if (value) req.setHeader(name, value);
-            }
+    createSocket(req, options, cb) {
+        if (this._destroyed || req.destroyed) {
+            cb(new Error('Agent or request already destroyed'));
             return;
         }
-        super.setRequestProps?.(...args);
-    }
+        let cancelInFlight = null;
+        const cancelWrapper = () => cancelInFlight?.();
+        this._pendingCancels.add(cancelWrapper);
+        const onReqClose = () => {
+            this._pendingCancels.delete(cancelWrapper);
+            cancelWrapper();
+        };
+        req.once('close', onReqClose);
 
-    createSocket(req, options, cb) {
         const connectOpts = {
             ...options,
-            secureEndpoint: this.isSecureEndpoint(options)
+            secureEndpoint: this.isSecureEndpoint(),
+            onCancelRegister: (fn) => {
+                cancelInFlight = fn;
+                if (this._destroyed || req.destroyed) fn();
+            }
         };
         const name = this.getName(connectOpts);
         const fakeSocket = this.incrementSockets(name);
@@ -382,18 +295,20 @@ export class CustomMixedAgent extends http.Agent {
             .then(() => this.connect(req, connectOpts))
             .then(
                 (socket) => {
+                    req.removeListener('close', onReqClose);
+                    this._pendingCancels.delete(cancelWrapper);
                     this.decrementSockets(name, fakeSocket);
-                    if (socket instanceof http.Agent) {
-                        try {
-                            return socket.addRequest(req, connectOpts);
-                        } catch (err) {
-                            return cb(err);
-                        }
+                    if (this._destroyed || req.destroyed) {
+                        safeDestroy(socket?._parentSocksSocket, null, '[SocksAgent]', true);
+                        safeDestroy(socket, null, '[SocksAgent]', true);
+                        return;
                     }
                     this[INTERNAL].currentSocket = socket;
                     super.createSocket(req, options, cb);
                 },
                 (err) => {
+                    req.removeListener('close', onReqClose);
+                    this._pendingCancels.delete(cancelWrapper);
                     this.decrementSockets(name, fakeSocket);
                     cb(err);
                 }
@@ -419,163 +334,263 @@ export class CustomMixedAgent extends http.Agent {
     }
     set protocol(v) {}
 
-    /**
-     * Called when the node-core HTTP client library is creating a new HTTP(s) request.
-     */
     async connect(req, opts) {
-        // Decoded credentials — needed for both SOCKS auth and HTTP Proxy-Authorization.
         const decodedUser = this.proxyUsername ? decodeURIComponent(this.proxyUsername) : undefined;
         const decodedPass = this.proxyPassword ? decodeURIComponent(this.proxyPassword) : undefined;
 
-        // ---- Non-secure endpoint (plain HTTP through proxy) ----
         if (!opts.secureEndpoint) {
-            // SOCKS: transparent tunnel — the request is already in relative form,
-            // just create the tunnel and return the socket.
-            if (this.isSocks) {
-                const socket = await socksConnect({
-                    proxyHost: this.connectOpts.host,
-                    proxyPort: this.connectOpts.port,
-                    proxyProtocol: this.proxyProtocol,
-                    userId: decodedUser,
-                    password: decodedPass,
-                    destHost: opts.host || opts.hostname,
-                    destPort: opts.port || 80,
-                    timeout: opts.timeout,
-                    lookup: opts.lookup,
-                    socketOptions: this.socketOptions
-                });
-                req.emit('proxy', { proxy: this.proxyUrl, socket });
-                return socket;
-            }
-
-            // HTTP proxy: rewrite to absolute-URI and re-serialise headers.
-            req._header = null;
-            if (!req.path.includes('://')) {
-                this.setRequestProps(req, opts);
-            }
-            // At this point, the http ClientRequest's internal `_header` field
-            // might have already been set. If this is the case then we'll need
-            // to re-generate the string since we just changed the `req.path`.
-            let first;
-            let endOfHeaders;
-            req._implicitHeader();
-            if (req.outputData && req.outputData.length > 0) {
-                first = req.outputData[0].data;
-                endOfHeaders = first.indexOf('\r\n\r\n') + 4;
-                req.outputData[0].data = req._header + first.substring(endOfHeaders);
-            }
-            // Create a socket connection to the proxy server.
-            let socket2;
-            let event = 'connect';
-            if (this.proxyProtocol === 'https') {
-                socket2 = tls.connect(this.connectOpts);
-                event = 'secureConnect';
-            } else {
-                socket2 = net.connect(this.connectOpts);
-            }
-
-            // Wait for the socket's `connect` event, so that this `callback()`
-            // function throws instead of the `http` request machinery. This is
-            // important for i.e. `PacProxyAgent` which determines a failed proxy
-            // connection via the `callback()` function throwing.
-            await once(socket2, event);
-            return socket2;
-        }
-
-        // ---- Secure endpoint (HTTPS through proxy) ----
-        if (!opts.host) {
-            throw new TypeError('No "host" provided');
-        }
-
-        if (this.isSocks) {
-            const socksSocket = await socksConnect({
+            const socket = await socksConnect({
                 proxyHost: this.connectOpts.host,
                 proxyPort: this.connectOpts.port,
                 proxyProtocol: this.proxyProtocol,
                 userId: decodedUser,
                 password: decodedPass,
-                destHost: opts.host,
-                destPort: opts.port || 443,
+                destHost: opts.host || opts.hostname,
+                destPort: opts.port || 80,
                 timeout: opts.timeout,
                 lookup: opts.lookup,
-                socketOptions: this.socketOptions
+                socketOptions: this.socketOptions,
+                onCancelRegister: opts.onCancelRegister
             });
-            req.emit('proxy', { proxy: this.proxyUrl, socket: socksSocket });
-            // Upgrade to TLS for the secure endpoint.
-            const copiedOpts = setServernameFromNonIpHost(opts);
-            ['host', 'path', 'port'].forEach((key) => void delete copiedOpts[key]);
-            const tlsSocket = tls.connect({ ...copiedOpts, socket: socksSocket });
-            tlsSocket.once('error', (error) => {
-                logError('[socks-agent-error]', error.message);
-                safeDestroy(socksSocket);
-                safeDestroy(tlsSocket);
-                safeDestroy(req);
-            });
-            return tlsSocket;
+            req.emit('proxy', { proxy: this.proxyUrl, socket });
+            return socket;
         }
 
-        // HTTP / HTTPS CONNECT tunnel
-        let socket;
-        if (this.proxyProtocol === 'https') {
-            socket = tls.connect(setServernameFromNonIpHost(this.connectOpts));
-        } else {
-            socket = net.connect(this.connectOpts);
+        if (!opts.host) {
+            throw new TypeError('No "host" provided');
         }
 
-        const host = net.isIPv6(opts.host) ? `[${opts.host}]` : opts.host;
-        const headers = { Host: `${host}:${opts.port}` };
-        if (this.proxyUsername || this.proxyPassword) {
-            const auth = `${decodeURIComponent(this.proxyUsername ?? '')}:${decodeURIComponent(this.proxyPassword ?? '')}`;
-            headers['Proxy-Authorization'] = `Basic ${Buffer.from(auth).toString('base64')}`;
-        }
-        headers['Proxy-Connection'] = this.keepAlive ? 'Keep-Alive' : 'close';
-        let payload = `CONNECT ${host}:${opts.port} HTTP/1.1\r\n`;
-        for (const name of Object.keys(headers)) {
-            payload += `${name}: ${headers[name]}\r\n`;
-        }
-
-        const proxyResponsePromise = parseProxyResponse(socket);
-        socket.write(`${payload}\r\n`);
-
-        const { connect, buffered } = await proxyResponsePromise;
-        req.emit('proxyConnect', connect);
-        this.emit('proxyConnect', connect, req);
-
-        if (connect.statusCode === 200) {
-            req.once('socket', (socket) => socket.resume());
-            // The proxy is connecting to a TLS server, so upgrade
-            // this socket connection to a TLS connection.
-            const copiedOpts = setServernameFromNonIpHost(opts);
-            ['host', 'path', 'port'].forEach((key) => void delete copiedOpts[key]);
-            return tls.connect({ ...copiedOpts, socket });
-        }
-
-        // Some other status code that's not 200... need to re-play the HTTP
-        // header "data" events onto the socket once the HTTP machinery is
-        // attached so that the node core `http` can parse and handle the
-        // error status code.
-
-        // Close the original socket, and a new "fake" socket is returned
-        // instead, so that the proxy doesn't get the HTTP request
-        // written to it (which may contain `Authorization` headers or other
-        // sensitive data).
-        //
-        // See: https://hackerone.com/reports/541502
-        safeDestroy(socket, null, '[CustomHttpAgent]', true);
-
-        const fakeSocket = createFakeSocket();
-        fakeSocket.readable = true;
-
-        // Need to wait for the "socket" event to re-play the "data" events.
-        req.once('socket', (s) => {
-            assert(s.listenerCount('data') > 0);
-
-            // Replay the "buffered" Buffer onto the fake `socket`, since at
-            // this point the HTTP module machinery has been hooked up for
-            // the user.
-            s.push(buffered);
-            s.push(null);
+        const socksSocket = await socksConnect({
+            proxyHost: this.connectOpts.host,
+            proxyPort: this.connectOpts.port,
+            proxyProtocol: this.proxyProtocol,
+            userId: decodedUser,
+            password: decodedPass,
+            destHost: opts.host,
+            destPort: opts.port || 443,
+            timeout: opts.timeout,
+            lookup: opts.lookup,
+            socketOptions: this.socketOptions,
+            onCancelRegister: opts.onCancelRegister
         });
-        return fakeSocket;
+        req.emit('proxy', { proxy: this.proxyUrl, socket: socksSocket });
+        const copiedOpts = setServernameFromNonIpHost(opts);
+        ['host', 'path', 'port', 'onCancelRegister'].forEach((key) => void delete copiedOpts[key]);
+        const tlsSocket = tls.connect({ ...copiedOpts, socket: socksSocket });
+        // Expose underlying SOCKS socket so protocol upgrades (wss://) can clear its idle timeout,
+        // and avoid capturing `req` in a persistent listener on a pooled keep-alive TLSSocket.
+        tlsSocket._parentSocksSocket = socksSocket;
+        tlsSocket.on('error', (error) => {
+            logError('[socks-agent-error]', error.message);
+            safeDestroy(socksSocket, null, '[SocksAgent]', true);
+            safeDestroy(tlsSocket, null, '[SocksAgent]', true);
+        });
+        tlsSocket.once('close', () => safeDestroy(socksSocket, null, '[SocksAgent]', true));
+        socksSocket.once('close', () => safeDestroy(tlsSocket, null, '[SocksAgent]', true));
+        return tlsSocket;
+    }
+}
+
+/**
+ * Subclass of Node's built-in `http.Agent` for forwarding plain-HTTP targets (and `ws://`
+ * upgrades) through an `http://` or `https://` upstream proxy.
+ *
+ * `proxyEnv` is intentionally omitted so `ClientRequest` skips `rewriteForProxiedHttp` /
+ * `validateRequestAuthority` (which throws `ERR_INVALID_ARG_VALUE` or overwrites `Host`
+ * whenever `keepHostHeader: true` or `hackRequest` sets a custom `Host` header). Instead,
+ * `addRequest()` rewrites `req.path` into absolute-URI form from the target authority while
+ * leaving `Host` untouched, and `createConnection()` synchronously connects to the proxy.
+ */
+export class CustomHttpProxyAgent extends http.Agent {
+    proxyConnectOpts;
+    proxyProtocol;
+    proxyAuth;
+
+    constructor(proxy, options) {
+        super(options);
+        this.proxyProtocol = proxy.protocol;
+        this.proxyConnectOpts = {
+            host: proxy.host,
+            port: proxy.port,
+            ...(proxy.protocol === 'https'
+                ? {
+                      ALPNProtocols: ['http/1.1'],
+                      rejectUnauthorized: options?.rejectUnauthorized ?? false,
+                      ...(proxy.host && !net.isIP(proxy.host) ? { servername: proxy.host } : {})
+                  }
+                : {})
+        };
+        if (proxy.username || proxy.password) {
+            const auth = `${decodeURIComponent(proxy.username ?? '')}:${decodeURIComponent(proxy.password ?? '')}`;
+            this.proxyAuth = `Basic ${Buffer.from(auth).toString('base64')}`;
+        } else {
+            this.proxyAuth = null;
+        }
+    }
+
+    addRequest(req, opts, ...rest) {
+        const normalizedOpts = typeof opts === 'string' ? { host: opts, port: rest[0], localAddress: rest[1] } : (opts ?? {});
+        const prevHeader = req._header;
+        req._header = null;
+
+        if (req.method !== 'CONNECT' && !(req.method === 'OPTIONS' && req.path === '*')) {
+            if (!/^https?:\/\//i.test(req.path)) {
+                const rawHost = String(normalizedOpts.host || normalizedOpts.hostname || 'localhost').replace(/^\[|\]$/g, '');
+                const host = net.isIPv6(rawHost) ? `[${rawHost}]` : rawHost;
+                const portPart = normalizedOpts.port && Number(normalizedOpts.port) !== 80 ? `:${normalizedOpts.port}` : '';
+                const pathPart = req.path.startsWith('/') ? req.path : `/${req.path}`;
+                req.path = `http://${host}${portPart}${pathPart}`;
+            }
+        }
+
+        if (this.proxyAuth) {
+            req.setHeader('Proxy-Authorization', this.proxyAuth);
+        }
+        req.setHeader('Proxy-Connection', this.keepAlive ? 'keep-alive' : 'close');
+
+        if (prevHeader) {
+            let bodyTail = '';
+            if (req.outputData && req.outputData.length > 0) {
+                const first = req.outputData[0].data;
+                if (typeof first === 'string' && first.startsWith(prevHeader)) {
+                    bodyTail = first.slice(prevHeader.length);
+                    req.outputSize -= first.length;
+                    req.outputData.shift();
+                }
+            }
+            req._headerSent = false;
+            req._implicitHeader();
+            if (bodyTail) {
+                req.outputData.push({ data: bodyTail, encoding: 'latin1', callback: null });
+                req.outputSize += bodyTail.length;
+            }
+        }
+
+        return super.addRequest(req, opts, ...rest);
+    }
+
+    createConnection(...args) {
+        const normalized = net._normalizeArgs(args);
+        const opts = normalized[0];
+        const cb = normalized[1];
+        const lookup = opts?.lookup ?? this.options?.lookup;
+        const connectOpts = {
+            ...this.proxyConnectOpts,
+            ...(opts?.keepAlive ? { keepAlive: opts.keepAlive, keepAliveInitialDelay: opts.keepAliveInitialDelay } : {}),
+            ...(opts?.noDelay !== undefined ? { noDelay: opts.noDelay } : {}),
+            ...(opts?.timeout ? { timeout: opts.timeout } : {}),
+            ...(typeof lookup === 'function' ? { lookup } : {})
+        };
+        if (this.proxyProtocol === 'https') {
+            return tls.connect(connectOpts, cb);
+        }
+        return net.connect(connectOpts, cb);
+    }
+}
+
+/**
+ * Subclass of Node's built-in `https.Agent` (`proxyEnv`) for HTTPS targets via an `http://` or
+ * `https://` upstream proxy. Forwards custom `lookup` (`lookupCached`) and TLS proxy options
+ * (`ALPNProtocols`, SNI `servername`, `rejectUnauthorized`) into `proxyConnectionOptions`, which
+ * Node's internal `ProxyConfig` otherwise initializes with `{ host, port }` only.
+ */
+export class CustomHttpsProxyAgent extends HttpsAgent {
+    proxyConnectionOptions;
+    _pendingTunnelSockets = new Set();
+    _captureNextTunnelSocket = null;
+    _destroyed = false;
+
+    constructor(options) {
+        super(options);
+        const sym = Object.getOwnPropertySymbols(this).find((s) => s.description === 'kProxyConfig');
+        const proxyConfig = sym ? this[sym] : null;
+        this.proxyConnectionOptions = proxyConfig?.proxyConnectionOptions ?? null;
+        if (this.proxyConnectionOptions) {
+            if (typeof options?.lookup === 'function') {
+                this.proxyConnectionOptions.lookup = options.lookup;
+            }
+            if (proxyConfig.protocol === 'https:') {
+                this.proxyConnectionOptions.ALPNProtocols ??= ['http/1.1'];
+                if (this.proxyConnectionOptions.host && !net.isIP(this.proxyConnectionOptions.host)) {
+                    this.proxyConnectionOptions.servername ??= this.proxyConnectionOptions.host;
+                }
+                if (options?.rejectUnauthorized !== undefined) {
+                    this.proxyConnectionOptions.rejectUnauthorized = options.rejectUnauthorized;
+                }
+            }
+        }
+    }
+
+    destroy(err) {
+        this._destroyed = true;
+        for (const s of this._pendingTunnelSockets) {
+            safeDestroy(s, null, '[CustomHttpsProxyAgent]', true);
+        }
+        this._pendingTunnelSockets.clear();
+        return super.destroy(err);
+    }
+
+    createSocket(req, options, cb) {
+        if (this._destroyed || req.destroyed) {
+            cb(new Error('Agent or request already destroyed'));
+            return;
+        }
+        let pendingProxySocket = null;
+        let tunnelSettled = false;
+        const onReqClose = () => {
+            if (!tunnelSettled && pendingProxySocket && !pendingProxySocket.destroyed) {
+                safeDestroy(pendingProxySocket, null, '[CustomHttpsProxyAgent]', true);
+            }
+        };
+        req.once('close', onReqClose);
+
+        const prevCapture = this._captureNextTunnelSocket;
+        this._captureNextTunnelSocket = (sock) => {
+            pendingProxySocket = sock;
+        };
+        try {
+            super.createSocket(req, options, (err, tlsOrRawSocket) => {
+                tunnelSettled = true;
+                req.removeListener('close', onReqClose);
+                if (pendingProxySocket) {
+                    this._pendingTunnelSockets.delete(pendingProxySocket);
+                }
+                if (!err && tlsOrRawSocket && (this._destroyed || req.destroyed)) {
+                    safeDestroy(tlsOrRawSocket, null, '[CustomHttpsProxyAgent]', true);
+                    safeDestroy(pendingProxySocket, null, '[CustomHttpsProxyAgent]', true);
+                    return;
+                }
+                cb(err, tlsOrRawSocket);
+            });
+        } finally {
+            this._captureNextTunnelSocket = prevCapture;
+        }
+    }
+
+    createConnection(...args) {
+        if (this.proxyConnectionOptions) {
+            const opts =
+                (args[0] !== null && typeof args[0] === 'object' && args[0]) ||
+                (args[1] !== null && typeof args[1] === 'object' && args[1]) ||
+                (args[2] !== null && typeof args[2] === 'object' && args[2]) ||
+                null;
+            const lookup = opts?.lookup ?? this.options?.lookup;
+            if (typeof lookup === 'function') {
+                this.proxyConnectionOptions.lookup = lookup;
+            } else {
+                delete this.proxyConnectionOptions.lookup;
+            }
+        }
+        const socket = super.createConnection(...args);
+        if (socket) {
+            if (this._destroyed) {
+                safeDestroy(socket, null, '[CustomHttpsProxyAgent]', true);
+                return socket;
+            }
+            this._captureNextTunnelSocket?.(socket);
+            this._pendingTunnelSockets.add(socket);
+            socket.once('close', () => this._pendingTunnelSockets.delete(socket));
+        }
+        return socket;
     }
 }

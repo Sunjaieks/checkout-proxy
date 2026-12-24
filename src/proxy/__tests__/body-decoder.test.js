@@ -241,9 +241,7 @@ describe('body-decoder utilities', () => {
         });
 
         test('parses meta http-equiv Content-Type with charset', () => {
-            expect(parseMetaCharset('<meta http-equiv="Content-Type" content="text/html; charset=EUC-JP">')).toBe(
-                'euc-jp'
-            );
+            expect(parseMetaCharset('<meta http-equiv="Content-Type" content="text/html; charset=EUC-JP">')).toBe('euc-jp');
             expect(parseMetaCharset('<meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1">')).toBe(
                 'iso-8859-1'
             );
