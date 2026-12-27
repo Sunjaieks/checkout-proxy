@@ -12,6 +12,7 @@ const {
     CLOUDCLI_PRELOAD_FILE_NAME,
     CLOUDCLI_PRELOAD_FRAGMENT_ENV,
     CLOUDCLI_PRELOAD_SOURCE,
+    MIN_CLOUDCLI_NODE_MAJOR,
     installCloudCliPreload,
     quoteNodeOptionValue,
     removeCloudCliPreload
@@ -288,5 +289,40 @@ describe.each(Object.entries(PROBES))('the preload inside %s', (name, probe) => 
 
         expect(report.nodeOptions).toBe('--max-old-space-size=128');
         expect(report.updateCheck).toEqual({ error: 'cloudcli update check skipped by Checkout-Proxy' });
+    });
+});
+
+describe('Node.js minimum version check in preload', () => {
+    test('exits immediately with code 1 and a clear error when default Node is older than v20', () => {
+        const spoofPath = path.join(directory, 'spoof-v18.cjs');
+        fs.writeFileSync(spoofPath, `Object.defineProperty(process.versions, 'node', { value: '18.9.1' });\n`);
+        const entryPath = path.join(directory, 'entry.mjs');
+        fs.writeFileSync(entryPath, `console.log('should-not-run');\n`);
+
+        // Prepend the spoof --require before installCloudCliPreload appends the preload, so Node runs
+        // the spoof first and the preload observes process.versions.node === '18.9.1'.
+        const env = baseEnv({ NODE_OPTIONS: `--require ${quoteNodeOptionValue(spoofPath)}` });
+        installCloudCliPreload(env, directory);
+
+        const result = spawnSync(process.execPath, [entryPath], { env, encoding: 'utf8' });
+
+        expect(result.status).toBe(1);
+        expect(result.stdout).toBe('');
+        expect(result.stderr).toContain('Default Node.js v18.9.1');
+        expect(result.stderr).toContain(`requires Node.js v${MIN_CLOUDCLI_NODE_MAJOR} or newer`);
+    });
+
+    test('allows startup when default Node is v20 or newer', () => {
+        const entryPath = path.join(directory, 'entry.mjs');
+        fs.writeFileSync(entryPath, `console.log('ok');\n`);
+
+        const env = baseEnv();
+        installCloudCliPreload(env, directory);
+
+        const result = spawnSync(process.execPath, [entryPath], { env, encoding: 'utf8' });
+
+        expect(result.status).toBe(0);
+        expect(result.stdout.trim()).toBe('ok');
+        expect(result.stderr).toBe('');
     });
 });

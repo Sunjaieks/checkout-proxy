@@ -421,9 +421,12 @@ function renderProfiles(expandIndex = null) {
             }
         });
         item.addEventListener('click', (event) => {
-            // Checked outside the debounce so a discarded drag, or a click on a row icon (the
-            // "more" toggle is not debounced), does not consume the debounce window of the
-            // click that follows it.
+            // `debounce()` uses a single module-wide 400ms cooldown shared by all debounced
+            // buttons/rows: merely invoking a debounced handler starts that cooldown even if it
+            // returns early. Keep these guards outside `onProfileClick` so:
+            //   1. releasing a text-selection drag on a row does not block a real click right after;
+            //   2. clicking a row icon (like the non-debounced "more" toggle, whose click bubbles up
+            //      to `item`) does not block the immediate follow-up click on Copy or Delete.
             if (isDragRelease(event)) return;
             if (event.target.closest('.profile-actions-cluster, .profile-anchor-icon')) return;
             onProfileClick(event);
@@ -959,9 +962,10 @@ let evidenceModeEnabled = false;
 // Evidence Mode is offered only while the built-in hack function still exists under its
 // shipped name; a renamed or deleted function hides the tool.
 function isEvidenceHackConfigured(config) {
-    const entry = config?.reusableHackFunctions?.[EVIDENCE_HACK_FUNCTION_NAME];
-    const body = Array.isArray(entry) ? entry[1] : entry;
-    return typeof body === 'string' && body.trim() !== '';
+    const list = config?.reusableHackFunctions?.functions;
+    if (!Array.isArray(list)) return false;
+    const entry = list.find((item) => item?.name === EVIDENCE_HACK_FUNCTION_NAME);
+    return typeof entry?.body === 'string' && entry.body.trim() !== '';
 }
 
 function renderEvidenceStatus(enabled) {
@@ -1126,16 +1130,25 @@ window.electronAPI.onConfigUpdated((config, profileColors, status) => {
             recentUsedMap.set(status.keepHistoryFor, history);
         }
     }
+    // Rebuilding the list collapses every row's "more" action cluster by default (`null`);
+    // after a profile move, keep the moved row expanded at its new index (`move.to`) so the
+    // user can keep clicking move-up / move-down without re-opening the menu each time.
     renderProfiles(isMove ? move.to : null);
     updateStatusDisplay({
         appPort: config.appPort,
         ...status
     });
     if (isMove) {
+        // Follow the moved row if it moved out of the visible scroll area (e.g. wrapped from top
+        // to bottom or vice versa), honoring the OS "reduce motion" accessibility setting.
         profilesAreaInnerEl.children[move.to]?.scrollIntoView({
             block: 'nearest',
             behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'
         });
+        // `renderProfiles` + `updateStatusDisplay` just recreated the active row's DOM and
+        // re-applied `.on`, which triggers `.profile-item.on`'s 0.4s `profileLineFill` animation
+        // from 0%. Snap its animations to their end state so reordering doesn't flash/re-animate
+        // an already-active row.
         profilesAreaInnerEl
             .querySelector('.profile-item.on')
             ?.getAnimations({ subtree: true })

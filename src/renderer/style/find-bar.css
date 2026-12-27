@@ -74,16 +74,28 @@
     background-color: rgba(255, 152, 0, 0.35);
 }
 
-.find-highlight {
+::highlight(find-highlight) {
     background-color: #ffeb3b;
     color: #000;
-    padding: 1px 2px;
-    border-radius: 2px;
 }
 
-.find-highlight-current {
+::highlight(find-highlight-current) {
     background-color: #ff9800;
     color: #000;
-    padding: 1px 2px;
-    border-radius: 2px;
+}
+
+.find-bar-marks {
+    display: none;
+    position: fixed;
+    top: 0;
+    right: 0;
+    width: 12px;
+    height: 100vh;
+    pointer-events: none;
+    mix-blend-mode: multiply;
+    z-index: 999;
+}
+
+.find-bar-marks.visible {
+    display: block;
 }

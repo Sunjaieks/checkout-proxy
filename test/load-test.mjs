@@ -435,12 +435,16 @@ forwardProxy.on('connect', (req, clientSocket, head) => {
 });
 const forwardProxyPort = await listen0(forwardProxy);
 
-// Reusable hack functions (including *Body rewrite & built-in Evidence toolbar)
+// Reusable hack functions (including useBody rewrite & built-in Evidence toolbar)
 const reusableFns = getReusableHackFunctions({
-    ...defaultConfig.reusableHackFunctions,
-    replaceEnvInBody: [
-        '/** Replace token in body */',
-        "(from,to)=>(req,res)=>{if(typeof res.body==='string')res.body=res.body.replaceAll(from,to);return res};"
+    functions: [
+        ...(defaultConfig.reusableHackFunctions?.functions || []),
+        {
+            name: 'replaceEnvInBody',
+            description: '/** Replace token in body */',
+            body: "(from,to)=>(req,res)=>{if(typeof res.body==='string')res.body=res.body.replaceAll(from,to);return res};",
+            options: { useBody: true }
+        }
     ]
 });
 

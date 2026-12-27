@@ -17,7 +17,12 @@ const {
     restoreEncodingHeaders,
     dropStaleRepresentationHeaders,
     getBufferedBytesInFlight,
+    getReadonlyReqBytesInFlight,
+    MAX_READONLY_REQ_TOTAL_BYTES,
+    MAX_REWRITE_TOTAL_BYTES,
+    reserveReadonlyReqBytes,
     runHackChain,
+    tapReadonlyStream,
     transformBody
 } = require('../body-rewriter.js');
 
@@ -137,6 +142,86 @@ describe('runHackChain', () => {
         const { result, body } = run([() => undefined], 'a');
         expect(result).toBeUndefined();
         expect(body).toBe('a');
+    });
+
+    test('exposes read-only requestOptions.body only to "with body" functions and isolates/ignores mutations', () => {
+        const reqOptions = { method: 'POST', path: '/graphql', headers: {} };
+        const seenReq = [];
+        const hasReqBody = [];
+        const fns = [
+            (req, res) => {
+                seenReq.push(req.body);
+                hasReqBody.push('body' in req);
+                req.body = 'spoofed-by-non-body';
+                return res;
+            },
+            markWithBodyHack((req, res) => {
+                seenReq.push(req.body);
+                hasReqBody.push('body' in req);
+                req.body = 12345; // invalid type on read-only requestOptions.body must NOT error
+                res.body = `${res.body}:${req.body}`;
+                return res;
+            }),
+            (req, res) => {
+                seenReq.push(req.body);
+                hasReqBody.push('body' in req);
+                return res;
+            },
+            markWithBodyHack((req, res) => {
+                seenReq.push(req.body);
+                hasReqBody.push('body' in req);
+                delete req.body;
+                return { ...res, body: `${res.body}|${req.body}` };
+            })
+        ];
+        const out = runHackChain(fns, { code: 200, headers: {} }, (f, acc) => f(reqOptions, acc), {
+            body: 'resp',
+            requestOptions: reqOptions,
+            requestBody: '{"op":"GetCart"}',
+            headers: html()
+        });
+        expect(seenReq).toEqual([undefined, '{"op":"GetCart"}', undefined, '{"op":"GetCart"}']);
+        expect(hasReqBody).toEqual([false, true, false, true]);
+        expect(out.error).toBeNull();
+        expect(out.attempted).toBe(false);
+        expect(out.body).toBe('resp:12345|undefined');
+        expect('body' in reqOptions).toBe(false);
+    });
+
+    test('offers requestOptions.body even when response body is undefined, and vice versa', () => {
+        const reqOptions = { method: 'POST', headers: {} };
+        const seen = [];
+        const out1 = runHackChain(
+            [
+                markWithBodyHack((req, res) => {
+                    seen.push({ reqHas: 'body' in req, reqBody: req.body, resHas: 'body' in res, resBody: res.body });
+                    res.headers['x-req'] = req.body;
+                    return res;
+                })
+            ],
+            { code: 204, headers: {} },
+            (f, acc) => f(reqOptions, acc),
+            { body: undefined, requestOptions: reqOptions, requestBody: '{"a":1}', headers: {} }
+        );
+        expect(seen[0]).toEqual({ reqHas: true, reqBody: '{"a":1}', resHas: false, resBody: undefined });
+        expect(out1.result.headers['x-req']).toBe('{"a":1}');
+        expect(out1.attempted).toBe(false);
+        expect('body' in reqOptions).toBe(false);
+
+        const out2 = runHackChain(
+            [
+                markWithBodyHack((req, res) => {
+                    seen.push({ reqHas: 'body' in req, reqBody: req.body, resHas: 'body' in res, resBody: res.body });
+                    res.body = res.body + '!';
+                    return res;
+                })
+            ],
+            { code: 200, headers: {} },
+            (f, acc) => f(reqOptions, acc),
+            { body: 'ok', requestOptions: reqOptions, requestBody: undefined, headers: html() }
+        );
+        expect(seen[1]).toEqual({ reqHas: false, reqBody: undefined, resHas: true, resBody: 'ok' });
+        expect(out2.body).toBe('ok!');
     });
 });
 
@@ -438,5 +523,122 @@ describe('collectStream limits', () => {
         stream.end('x');
         await done;
         expect(jest.getTimerCount()).toBe(0);
+    });
+});
+
+describe('tapReadonlyStream and independent 128MB readonly request budget', () => {
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    test('independent budget constant is 128MB outside 256MB MAX_REWRITE_TOTAL_BYTES (384MB combined)', () => {
+        expect(MAX_REWRITE_TOTAL_BYTES).toBe(256 * 1024 * 1024);
+        expect(MAX_READONLY_REQ_TOTAL_BYTES).toBe(128 * 1024 * 1024);
+    });
+
+    test('holds readonlyReqBytesInFlight across stream end (TTFB wait) until idempotent release()', async () => {
+        const stream = new PassThrough();
+        const tap = tapReadonlyStream(stream, { maxWaitMs: 5000 });
+        stream.write('hello ');
+        stream.end('world');
+        const { raw, overflow } = await tap.waitResult();
+        expect(overflow).toBeNull();
+        expect(raw.toString()).toBe('hello world');
+        // Still accounted across TTFB until explicitly released
+        expect(getReadonlyReqBytesInFlight()).toBe(11);
+        expect(getBufferedBytesInFlight()).toBe(0);
+        expect(jest.getTimerCount()).toBe(0);
+
+        tap.release();
+        expect(getReadonlyReqBytesInFlight()).toBe(0);
+        // Idempotent second release must not underflow
+        tap.release();
+        expect(getReadonlyReqBytesInFlight()).toBe(0);
+    });
+
+    test('overflowing maxBytes never pauses the stream and immediately releases its budget', async () => {
+        const stream = new PassThrough();
+        const piped = [];
+        stream.on('data', (c) => piped.push(c));
+        const tap = tapReadonlyStream(stream, { maxBytes: 5, maxWaitMs: 5000 });
+        stream.write('1234');
+        expect(getReadonlyReqBytesInFlight()).toBe(4);
+        stream.write('5678');
+        expect(stream.isPaused()).toBe(false);
+        expect(getReadonlyReqBytesInFlight()).toBe(0);
+        stream.end('9');
+        const { raw, overflow } = await tap.waitResult();
+        expect(overflow).toBe('size');
+        expect(raw).toBeNull();
+        expect(Buffer.concat(piped).toString()).toBe('123456789');
+    });
+
+    test('exhausting readonly maxTotalBytes degrades only new readonly taps and never starves collectStream', async () => {
+        const s1 = new PassThrough();
+        const tap1 = tapReadonlyStream(s1, { maxTotalBytes: 10, maxWaitMs: 5000 });
+        s1.end('12345678'); // 8 bytes held across TTFB
+        await tap1.waitResult();
+        expect(getReadonlyReqBytesInFlight()).toBe(8);
+
+        const s2 = new PassThrough();
+        const tap2 = tapReadonlyStream(s2, { maxTotalBytes: 10, maxWaitMs: 5000 });
+        s2.end('abcd'); // 8 + 4 > 10 -> budget overflow
+        const r2 = await tap2.waitResult();
+        expect(r2).toEqual({ raw: null, overflow: 'budget' });
+        expect(s2.isPaused()).toBe(false);
+        expect(getReadonlyReqBytesInFlight()).toBe(8);
+
+        // Meanwhile collectStream uses its own independent 256MB budget and still succeeds
+        const respStream = new PassThrough();
+        const respDone = collectStream(respStream, { maxWaitMs: 5000 });
+        respStream.end('response-payload');
+        const collected = await respDone;
+        expect(collected.overflow).toBe(false);
+        expect(Buffer.concat(collected.chunks).toString()).toBe('response-payload');
+
+        tap1.release();
+        expect(getReadonlyReqBytesInFlight()).toBe(0);
+    });
+
+    test('releases reserved bytes on timeout, stream error, premature close, and cancelIfUnread', async () => {
+        // Timeout
+        const sTimeout = new PassThrough();
+        const tapTimeout = tapReadonlyStream(sTimeout, { maxWaitMs: 1000 });
+        sTimeout.write('abc');
+        expect(getReadonlyReqBytesInFlight()).toBe(3);
+        jest.advanceTimersByTime(1000);
+        expect(await tapTimeout.waitResult()).toEqual({ raw: null, overflow: 'timeout' });
+        expect(getReadonlyReqBytesInFlight()).toBe(0);
+
+        // Stream error
+        const sErr = new PassThrough();
+        const tapErr = tapReadonlyStream(sErr, { maxWaitMs: 1000 });
+        sErr.write('xy');
+        sErr.destroy(new Error('boom'));
+        expect(await tapErr.waitResult()).toEqual({ raw: null, overflow: 'error' });
+        expect(getReadonlyReqBytesInFlight()).toBe(0);
+
+        // Premature close without end
+        const sClose = new PassThrough();
+        const tapClose = tapReadonlyStream(sClose, { maxWaitMs: 1000 });
+        sClose.write('z');
+        sClose.destroy();
+        expect(await tapClose.waitResult()).toEqual({ raw: null, overflow: 'aborted' });
+        expect(getReadonlyReqBytesInFlight()).toBe(0);
+
+        // cancelIfUnread (Expect: 100-continue early rejection)
+        const sUnread = new PassThrough();
+        const tapUnread = tapReadonlyStream(sUnread, { maxWaitMs: 1000 });
+        expect(await tapUnread.waitResult({ cancelIfUnread: true })).toEqual({ raw: null, overflow: 'unread' });
+        expect(getReadonlyReqBytesInFlight()).toBe(0);
+
+        // reserveReadonlyReqBytes direct check
+        const r1 = reserveReadonlyReqBytes(6, 10);
+        expect(r1.ok).toBe(true);
+        expect(getReadonlyReqBytesInFlight()).toBe(6);
+        expect(reserveReadonlyReqBytes(5, 10).ok).toBe(false);
+        expect(reserveReadonlyReqBytes(0, 10).ok).toBe(true);
+        r1.release();
+        r1.release();
+        expect(getReadonlyReqBytesInFlight()).toBe(0);
     });
 });

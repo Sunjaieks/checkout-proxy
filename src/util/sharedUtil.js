@@ -389,18 +389,49 @@ export const stringToColorArray = (str) => {
 export const toColorString = (obj) => {
     return `hsl(${obj[0]}, ${obj[1]}%, ${obj[2]}%)`;
 };
-export const getReusableHackFunctions = (reusableHackFunctions) =>
-    Object.entries(reusableHackFunctions || Object.create(null)).reduce((acc, [key, value]) => {
-        const v = Array.isArray(value) ? value[1]?.trim() : value?.trim();
-        if (key?.trim() && v) acc[key] = createReusableFunction(v);
+export const getReusableHackFunctions = (reusableHackFunctions) => {
+    const list = Array.isArray(reusableHackFunctions?.functions) ? reusableHackFunctions.functions : [];
+    return list.reduce((acc, item) => {
+        const name = typeof item?.name === 'string' ? item.name.trim() : '';
+        const body = typeof item?.body === 'string' ? item.body.trim() : '';
+        if (name && body) {
+            const fn = createReusableFunction(body);
+            if (item?.options?.useBody === true && typeof fn === 'function') {
+                fn[WITH_BODY_HACK] = true;
+            }
+            acc[name] = fn;
+        }
         return acc;
     }, Object.create(null));
-// A hack function whose name ends with BODY_HACK_NAME_SUFFIX receives and may change the body: the
+};
+// A hack function configured with `options.useBody: true` receives and may change the body: the
 // proxy then reads the whole body before running the hack chain. Any other hack function does not
-// receive the body (and without a *Body function in the chain, the body is streamed untouched).
-export const BODY_HACK_NAME_SUFFIX = 'Body';
+// receive the body (and without a `useBody` function in the chain, the body is streamed untouched).
 export const WITH_BODY_HACK = Symbol.for('checkout-proxy.withBodyHack');
 export const hackFunctionName = (entry) => /^\s*([A-Za-z_$][\w$]*)/.exec(entry ?? '')?.[1] ?? '';
+// Extract the declared function name from a single hack-function editor source string (stripping
+// any leading whitespace and // or /* */ comments). Tolerates incomplete/syntax-error bodies so
+// the UI list header can update cleanly on editor blur.
+export const extractHackFunctionNameFromSource = (sourceCode) => {
+    if (typeof sourceCode !== 'string') return '';
+    let rest = sourceCode;
+    while (true) {
+        const trimmed = rest.trimStart();
+        if (trimmed.startsWith('//')) {
+            const nl = trimmed.indexOf('\n');
+            rest = nl === -1 ? '' : trimmed.slice(nl + 1);
+        } else if (trimmed.startsWith('/*')) {
+            const end = trimmed.indexOf('*/', 2);
+            if (end === -1) return '';
+            rest = trimmed.slice(end + 2);
+        } else {
+            rest = trimmed;
+            break;
+        }
+    }
+    const match = /^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/.exec(rest);
+    return match ? match[1] : '';
+};
 // `when` is true, or a predicate on the original headers deciding whether this call needs the body.
 export const markWithBodyHack = (fn, when = true) => {
     if (typeof fn !== 'function') return fn;
@@ -416,12 +447,56 @@ export const createHackFunction = (fEnv, functionStrings, fallback = (arg) => ar
               if (!f?.trim()) return fallback;
               const fn = new Function('return this.' + f.trim()).call(fEnv);
               const name = hackFunctionName(f);
-              const hack = name.endsWith(BODY_HACK_NAME_SUFFIX) ? markWithBodyHack(fn) : fn;
+              const hack = fEnv?.[name]?.[WITH_BODY_HACK] === true ? markWithBodyHack(fn) : fn;
               if (name === EVIDENCE_HACK_FUNCTION_NAME && typeof hack === 'function') hack[EVIDENCE_TOOLBAR_HACK] = true;
               return hack;
           })
         : [];
 export const createReusableFunction = (functionString) => Function.call(null, 'return ' + functionString)();
+const HACK_FUNCTION_IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
+export const checkReusableHackFunctions = (reusableHackFunctions) => {
+    if (reusableHackFunctions === undefined || reusableHackFunctions === null) return reusableHackFunctions;
+    if (typeof reusableHackFunctions !== 'object' || Array.isArray(reusableHackFunctions)) {
+        throw new Error('Invalid reusableHackFunctions. Must be an object of the form { "functions": [ ... ] }.');
+    }
+    const unknownKeys = Object.keys(reusableHackFunctions).filter((key) => key !== 'functions');
+    if (unknownKeys.length > 0 || !Array.isArray(reusableHackFunctions.functions)) {
+        throw new Error('Invalid reusableHackFunctions. Must be an object of the form { "functions": [ ... ] }.');
+    }
+    const seenNames = new Set();
+    reusableHackFunctions.functions.forEach((item, index) => {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            throw new Error(`Invalid reusableHackFunctions.functions[${index}]. Must be an object.`);
+        }
+        if (typeof item.name !== 'string' || !HACK_FUNCTION_IDENTIFIER.test(item.name)) {
+            throw new Error(`Invalid reusableHackFunctions.functions[${index}].name. Must be a valid JavaScript identifier.`);
+        }
+        if (item.name.startsWith('__')) {
+            throw new Error(`Invalid reusableHackFunctions.functions[${index}].name ("${item.name}"). Must not start with "__".`);
+        }
+        if (seenNames.has(item.name)) {
+            throw new Error(`Duplicate hack function name "${item.name}" in reusableHackFunctions.functions.`);
+        }
+        seenNames.add(item.name);
+        if (typeof item.description !== 'string') {
+            throw new Error(`Invalid reusableHackFunctions.functions[${index}].description. Must be a string.`);
+        }
+        if (typeof item.body !== 'string' || !item.body.trim()) {
+            throw new Error(`Invalid reusableHackFunctions.functions[${index}].body. Must be a non-empty string.`);
+        }
+        if (!item.options || typeof item.options !== 'object' || Array.isArray(item.options)) {
+            throw new Error(
+                `Invalid reusableHackFunctions.functions[${index}].options. Must be an object with boolean "useBody".`
+            );
+        }
+        if (typeof item.options.useBody !== 'boolean') {
+            throw new Error(
+                `Invalid reusableHackFunctions.functions[${index}].options.useBody. Must be a boolean (true or false).`
+            );
+        }
+    });
+    return reusableHackFunctions;
+};
 export const checkConfig = (config) => {
     const configObj = JSON.parse(config);
     if (isPortInvalid(configObj)) {
@@ -435,6 +510,7 @@ export const checkConfig = (config) => {
     }
     configObj.profile.forEach(checkProfile);
     checkGlobalSettings(configObj.globalSettings);
+    checkReusableHackFunctions(configObj.reusableHackFunctions);
     return configObj;
 };
 export const setDefaultField = (config) => {
@@ -443,6 +519,7 @@ export const setDefaultField = (config) => {
     if (!isPortValid(config.globalSettings.ai.mcpPort)) {
         config.globalSettings.ai.mcpPort = MCP_DEFAULT_PORT;
     }
+    config.reusableHackFunctions = config.reusableHackFunctions ?? { functions: [] };
 };
 export const checkProfile = (profile) => {
     if (!profile?.name) {

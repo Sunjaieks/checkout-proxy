@@ -5,7 +5,7 @@
  */
 
 const path = require('node:path');
-const { removeNpmRunEnvironment } = require('../npmRunEnvironment.js');
+const { applyInlineEnvPrefix, removeNpmRunEnvironment } = require('../npmRunEnvironment.js');
 
 const realPlatform = process.platform;
 const setPlatform = (platform) => Object.defineProperty(process, 'platform', { value: platform });
@@ -28,7 +28,7 @@ const npmRunEnvironment = () => ({
     npm_config_global_prefix: '/Users/me/.nvm/versions/node/v24.21.0',
     npm_node_execpath: '/Users/me/.nvm/versions/node/v24.21.0/bin/node',
     npm_lifecycle_event: 'watch',
-    npm_package_version: '1.7.2',
+    npm_package_version: '1.8.0',
     PATH: joinPath(
         '/Users/me/checkout-proxy/node_modules/.bin',
         '/Users/me/node_modules/.bin',
@@ -122,5 +122,45 @@ describe('removeNpmRunEnvironment', () => {
 
         expect(removeNpmRunEnvironment(env)).toBe(env);
         expect(env).not.toHaveProperty('npm_config_prefix');
+    });
+});
+
+describe('applyInlineEnvPrefix', () => {
+    test('extracts SERVER_PORT=18887 into env and returns the remaining command', () => {
+        const env = { HOME: '/Users/me' };
+
+        expect(applyInlineEnvPrefix('  SERVER_PORT=18887 cloudcli ', env)).toBe('cloudcli');
+        expect(env).toEqual({ HOME: '/Users/me', SERVER_PORT: '18887' });
+    });
+
+    test('extracts multiple bare and quoted assignments while keeping trailing args and compound commands', () => {
+        const env = {};
+
+        expect(applyInlineEnvPrefix(`HOST=127.0.0.1 TITLE="my \\"app\\"" TAG='a b' cloudcli --port 18887 && echo ok`, env)).toBe(
+            'cloudcli --port 18887 && echo ok'
+        );
+        expect(env).toEqual({ HOST: '127.0.0.1', TITLE: 'my "app"', TAG: 'a b' });
+    });
+
+    test('leaves commands without leading assignments untouched', () => {
+        const env = { EXISTING: '1' };
+
+        expect(applyInlineEnvPrefix('cloudcli --port 18887', env)).toBe('cloudcli --port 18887');
+        expect(env).toEqual({ EXISTING: '1' });
+    });
+
+    test('replaces an existing key case-insensitively on Windows', () => {
+        setPlatform('win32');
+        const env = { Server_Port: '3001' };
+
+        expect(applyInlineEnvPrefix('SERVER_PORT=18887 cloudcli', env)).toBe('cloudcli');
+        expect(env).toEqual({ Server_Port: '18887' });
+    });
+
+    test('returns empty string when only assignments are given', () => {
+        const env = {};
+
+        expect(applyInlineEnvPrefix('SERVER_PORT=18887', env)).toBe('');
+        expect(env).toEqual({ SERVER_PORT: '18887' });
     });
 });

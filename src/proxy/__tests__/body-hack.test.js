@@ -12,14 +12,26 @@ jest.mock('electron', () => ({
     }
 }));
 
-// Lets a test shorten the rewrite wait so the "still arriving" fallback runs without waiting 30s.
+// Lets a test shorten the rewrite wait or shrink the readonly request budget without waiting 30s / 128MB.
 let mockRewriteWaitMs;
+let mockReadonlyTotalBytes;
 jest.mock('../body-rewriter.js', () => {
     const actual = jest.requireActual('../body-rewriter.js');
     return {
         ...actual,
         collectStream: (stream, opts) =>
-            actual.collectStream(stream, { maxWaitMs: mockRewriteWaitMs ?? actual.MAX_REWRITE_WAIT_MS, ...opts })
+            actual.collectStream(stream, { maxWaitMs: mockRewriteWaitMs ?? actual.MAX_REWRITE_WAIT_MS, ...opts }),
+        tapReadonlyStream: (stream, opts) =>
+            actual.tapReadonlyStream(stream, {
+                maxWaitMs: mockRewriteWaitMs ?? actual.MAX_REWRITE_WAIT_MS,
+                maxTotalBytes: mockReadonlyTotalBytes ?? actual.MAX_READONLY_REQ_TOTAL_BYTES,
+                ...opts
+            }),
+        reserveReadonlyReqBytes: (byteLength, maxTotalBytes) =>
+            actual.reserveReadonlyReqBytes(
+                byteLength,
+                maxTotalBytes ?? mockReadonlyTotalBytes ?? actual.MAX_READONLY_REQ_TOTAL_BYTES
+            )
     };
 });
 
@@ -37,7 +49,7 @@ const {
     setEvidenceHack
 } = require('../proxy-server.js');
 const { createHackFunction, getReusableHackFunctions, markWithBodyHack } = require('../../util/sharedUtil');
-const { wantsBody } = require('../body-rewriter.js');
+const { getBufferedBytesInFlight, getReadonlyReqBytesInFlight, wantsBody } = require('../body-rewriter.js');
 
 const withBody = (fn) => markWithBodyHack(fn);
 // A rule slot running the hack the current test put in it; "with body" exactly when that hack is.
@@ -162,26 +174,32 @@ beforeAll(async () => {
         )
     };
     // Hack functions referenced by name and compiled like a real configuration's rules.
-    const reusable = {
-        appendToBody: (s) => (opts, res) => {
-            res.body += s;
-            return res;
-        },
-        appendBodyText: (s) => (opts, res) => {
-            res.headers['x-append-saw'] = String(res.body);
-            res.headers['x-append-has-body'] = String('body' in res);
-            res.body = 'ignored' + s;
-            return res;
-        },
-        tagJsonBody: (key) => (opts) => {
-            opts.body = JSON.stringify({ ...JSON.parse(opts.body || '{}'), [key]: true });
-            return opts;
-        }
-    };
+    const reusable = getReusableHackFunctions({
+        functions: [
+            {
+                name: 'appendText',
+                description: '',
+                body: '(s) => (opts, res) => { res.body += s; return res; }',
+                options: { useBody: true }
+            },
+            {
+                name: 'appendBodyIgnored',
+                description: '',
+                body: "(s) => (opts, res) => { res.headers['x-append-saw'] = String(res.body); res.headers['x-append-has-body'] = String('body' in res); res.body = 'ignored' + s; return res; }",
+                options: { useBody: false }
+            },
+            {
+                name: 'tagJson',
+                description: '',
+                body: "(key) => (opts) => { opts.body = JSON.stringify({ ...JSON.parse(opts.body || '{}'), [key]: true }); return opts; }",
+                options: { useBody: true }
+            }
+        ]
+    });
     const namedRule = {
         target: `http://127.0.0.1:${upstreamPort}`,
-        hackRequest: createHackFunction(reusable, ["tagJsonBody('tagged')"]),
-        hackResponse: createHackFunction(reusable, ["appendBodyText('?')", "appendToBody('!')"], (_, res) => res)
+        hackRequest: createHackFunction(reusable, ["tagJson('tagged')"]),
+        hackResponse: createHackFunction(reusable, ["appendBodyIgnored('?')", "appendText('!')"], (_, res) => res)
     };
     // A rule calling the built-in Evidence Mode toolbar itself.
     const toolbarRule = {
@@ -218,6 +236,7 @@ afterEach(() => {
     requestHack = null;
     responseHacks = [];
     mockRewriteWaitMs = undefined;
+    mockReadonlyTotalBytes = undefined;
     setEvidenceHack(null);
 });
 
@@ -542,7 +561,7 @@ describe('response body', () => {
         };
     };
 
-    test('a body change by a hack whose name does not end with "Body" is ignored and the body is streamed', async () => {
+    test('a body change by a hack without options.useBody is ignored and the body is streamed', async () => {
         slowRoute('/stream', 'text/plain');
         responseHacks[0] = (opts, res) => {
             res.headers['x-hacked'] = String(res.body);
@@ -579,7 +598,7 @@ describe('response body', () => {
         await expect(waitForBody('/mixed', 'resBody')).resolves.toBe('orig+');
     });
 
-    test('hacks referenced by name: only a name ending with "Body" receives and changes the body, not one merely containing it', async () => {
+    test('hacks referenced by name: only a function with options.useBody: true receives and changes the body', async () => {
         upstreamRoutes['/named'] = (req, res) => {
             res.writeHead(200, { 'content-type': 'text/plain' });
             res.end('a');
@@ -859,7 +878,7 @@ describe('request body', () => {
         expect(upstreamSeen['/aborted']).toBeUndefined();
     });
 
-    test('a hackRequest referenced by a name ending with "Body" edits the request body', async () => {
+    test('a hackRequest with options.useBody: true edits the request body even without a "Body" name suffix', async () => {
         upstreamRoutes['/named-post'] = (req, res) => res.end('ok');
         await request({
             path: '/named-post',
@@ -1008,5 +1027,530 @@ describe('HTTPS (MITM) path', () => {
             tlsSocket.write('GET /secure-evidence HTTP/1.1\r\nHost: body-hack-secure.test\r\nConnection: close\r\n\r\n');
         });
         expect(raw.split('\r\n\r\n')[1]).toBe('<html><body>evidence</body></html>');
+    });
+});
+
+describe('requestOptions.body in hackResponse (read-only reference)', () => {
+    test('plain and gzipped POST JSON bodies are readable in hackResponse (useBody: true) on HTTP and HTTPS MITM', async () => {
+        upstreamRoutes['/gql'] = (req, res) => {
+            const payload = JSON.stringify({ data: { price: 100 } });
+            res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) });
+            res.end(payload);
+        };
+        responseHacks[0] = withBody((opts, res) => {
+            const payload = JSON.parse(opts.body);
+            if (payload.operationName === 'GetCart') {
+                const body = JSON.parse(res.body);
+                body.data.price = payload.coupon === 'VIP' ? 50 : 100;
+                res.body = JSON.stringify(body);
+            }
+            return res;
+        });
+
+        // 1. Plain JSON POST over HTTP
+        const r1 = await request({
+            path: '/gql',
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ operationName: 'GetCart', coupon: 'VIP' })
+        });
+        expect(JSON.parse(r1.raw.toString())).toEqual({ data: { price: 50 } });
+        await expect(waitForBody('/gql', 'reqBody')).resolves.toBe('{"operationName":"GetCart","coupon":"VIP"}');
+
+        // 2. Gzipped JSON POST over HTTP
+        upstreamRoutes['/gql-gz'] = upstreamRoutes['/gql'];
+        const gzReq = zlib.gzipSync(JSON.stringify({ operationName: 'GetCart', coupon: 'VIP' }));
+        const r2 = await request({
+            path: '/gql-gz',
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'content-encoding': 'gzip', 'content-length': gzReq.length },
+            body: gzReq
+        });
+        expect(JSON.parse(r2.raw.toString())).toEqual({ data: { price: 50 } });
+        await expect(waitForBody('/gql-gz', 'reqBody')).resolves.toBe('{"operationName":"GetCart","coupon":"VIP"}');
+
+        // 3. POST over HTTPS MITM CONNECT tunnel
+        upstreamRoutes['/gql-https'] = upstreamRoutes['/gql'];
+        const connectSocket = await new Promise((resolve, reject) => {
+            const req = http.request({
+                host: '127.0.0.1',
+                port: proxyPort,
+                method: 'CONNECT',
+                path: 'body-hack-secure.test:443'
+            });
+            req.on('connect', (_res, socket) => resolve(socket));
+            req.on('error', reject);
+            req.end();
+        });
+        const tlsSocket = tls.connect({
+            socket: connectSocket,
+            servername: 'body-hack-secure.test',
+            rejectUnauthorized: false
+        });
+        await new Promise((resolve, reject) => {
+            tlsSocket.once('secureConnect', resolve);
+            tlsSocket.once('error', reject);
+        });
+        const postPayload = JSON.stringify({ operationName: 'GetCart', coupon: 'VIP' });
+        const rawHttps = await new Promise((resolve, reject) => {
+            const chunks = [];
+            tlsSocket.on('data', (c) => chunks.push(c));
+            tlsSocket.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+            tlsSocket.on('error', reject);
+            tlsSocket.write(
+                `POST /gql-https HTTP/1.1\r\nHost: body-hack-secure.test\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(postPayload)}\r\nConnection: close\r\n\r\n${postPayload}`
+            );
+        });
+        expect(JSON.parse(rawHttps.split('\r\n\r\n')[1])).toEqual({ data: { price: 50 } });
+        expect(getReadonlyReqBytesInFlight()).toBe(0);
+    });
+
+    test('passive tap does NOT block upstream request streaming when only hackResponse uses useBody', async () => {
+        // Upstream receives chunk 1 BEFORE client sends chunk 2: this would deadlock if the proxy buffered the request first.
+        let onFirstUpstreamChunk;
+        const firstChunkReceived = new Promise((resolve) => {
+            onFirstUpstreamChunk = resolve;
+        });
+        upstreamHeadHooks['/stream-req-for-resp'] = (req) => {
+            req.once('data', (chunk) => {
+                if (chunk.toString().includes('part1')) onFirstUpstreamChunk();
+            });
+        };
+        upstreamRoutes['/stream-req-for-resp'] = (req, res) => {
+            res.writeHead(200, { 'content-type': 'text/plain' });
+            res.end('base');
+        };
+        responseHacks[0] = withBody((opts, res) => {
+            res.body = `${res.body}:${opts.body}`;
+            return res;
+        });
+
+        const req = http.request({
+            host: '127.0.0.1',
+            port: proxyPort,
+            method: 'POST',
+            path: 'http://body-hack.test/stream-req-for-resp',
+            headers: { Host: 'body-hack.test', 'content-type': 'text/plain' }
+        });
+        const responsePromise = new Promise((resolve, reject) => {
+            req.on('response', (res) => {
+                const chunks = [];
+                res.on('data', (c) => chunks.push(c));
+                res.on('end', () => resolve(Buffer.concat(chunks).toString()));
+                res.on('error', reject);
+            });
+            req.on('error', reject);
+        });
+        req.write('part1-');
+        await firstChunkReceived;
+        req.end('part2');
+
+        expect(await responsePromise).toBe('base:part1-part2');
+        expect(getReadonlyReqBytesInFlight()).toBe(0);
+    });
+
+    test('Evidence Mode and manual injectEvidenceToolbarToBody do NOT tap request bodies', async () => {
+        let inFlightDuringEvidence = -1;
+        let inFlightDuringToolbar = -1;
+        upstreamRoutes['/ev-post'] = (req, res) => {
+            inFlightDuringEvidence = getReadonlyReqBytesInFlight();
+            res.writeHead(200, { 'content-type': 'text/html' });
+            res.end('<html><body>ok</body></html>');
+        };
+        upstreamRoutes['/tb-post'] = (req, res) => {
+            inFlightDuringToolbar = getReadonlyReqBytesInFlight();
+            res.writeHead(200, { 'content-type': 'text/html' });
+            res.end('<html><body>ok</body></html>');
+        };
+
+        setEvidenceHack((opts, res) => res);
+        await request({
+            path: '/ev-post',
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: '{"x":"evidence-only"}'
+        });
+        expect(inFlightDuringEvidence).toBe(0);
+
+        setEvidenceHack(null);
+        await request({
+            host: 'toolbar-hack.test',
+            path: '/tb-post',
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: '{"x":"toolbar-only"}'
+        });
+        expect(inFlightDuringToolbar).toBe(0);
+        expect(getReadonlyReqBytesInFlight()).toBe(0);
+    });
+
+    test('reuses hackRequest final body (modified, cleared, rolled back, or header-reencoded) without double collection', async () => {
+        upstreamRoutes['/combo-mod'] = (req, res) => res.end('ok');
+        requestHack = withBody((opts) => {
+            opts.body = JSON.stringify({ ...JSON.parse(opts.body), env: 'prod' });
+            return opts;
+        });
+        const seenMod = [];
+        responseHacks[0] = withBody((opts, res) => {
+            seenMod.push(opts.body);
+            return res;
+        });
+        await request({
+            path: '/combo-mod',
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: '{"env":"stg"}'
+        });
+        expect(seenMod).toEqual(['{"env":"prod"}']);
+
+        // hackRequest removes body (null) -> hackResponse sees ''
+        upstreamRoutes['/combo-null'] = (req, res) => res.end('ok');
+        requestHack = withBody((opts) => ({ ...opts, body: null }));
+        const seenNull = [];
+        responseHacks[0] = withBody((opts, res) => {
+            seenNull.push(opts.body);
+            return res;
+        });
+        await request({
+            path: '/combo-null',
+            method: 'POST',
+            headers: { 'content-type': 'text/plain' },
+            body: 'remove-me'
+        });
+        expect(seenNull).toEqual(['']);
+
+        // hackRequest throws (rollback to original) -> hackResponse sees original text
+        upstreamRoutes['/combo-throw'] = (req, res) => res.end('ok');
+        requestHack = withBody((opts) => {
+            opts.body = 'broken';
+            throw new Error('req fail');
+        });
+        const seenRollback = [];
+        responseHacks[0] = withBody((opts, res) => {
+            seenRollback.push(opts.body);
+            return res;
+        });
+        await request({
+            path: '/combo-throw',
+            method: 'POST',
+            headers: { 'content-type': 'text/plain' },
+            body: 'original-req'
+        });
+        expect(seenRollback).toEqual(['original-req']);
+
+        // hackRequest (useBody: false) re-encodes via requestPlan -> hackResponse sees decoded text
+        upstreamRoutes['/combo-plan'] = (req, res) => res.end('ok');
+        requestHack = (opts) => {
+            opts.headers['content-encoding'] = 'gzip';
+            return opts;
+        };
+        const seenPlan = [];
+        responseHacks[0] = withBody((opts, res) => {
+            seenPlan.push(opts.body);
+            return res;
+        });
+        await request({
+            path: '/combo-plan',
+            method: 'POST',
+            headers: { 'content-type': 'text/plain' },
+            body: 'reencode-me'
+        });
+        expect(seenPlan).toEqual(['reencode-me']);
+        expect(zlib.gunzipSync(upstreamSeen['/combo-plan'].body).toString()).toBe('reencode-me');
+        await expect(waitForBody('/combo-plan', 'reqBody')).resolves.toBe('reencode-me');
+        expect(getReadonlyReqBytesInFlight()).toBe(0);
+    });
+
+    test('isolates requestOptions.body from non-useBody hacks and ignores read-only mutations in hackResponse', async () => {
+        upstreamRoutes['/ro-isolate'] = (req, res) => {
+            res.writeHead(200, { 'content-type': 'text/plain' });
+            res.end('resp');
+        };
+        const log = [];
+        responseHacks[0] = (opts, res) => {
+            log.push({ fn: 0, has: 'body' in opts, val: opts.body });
+            opts.body = 'spoof';
+            return res;
+        };
+        responseHacks[1] = withBody((opts, res) => {
+            log.push({ fn: 1, has: 'body' in opts, val: opts.body });
+            opts.body = 'mutated-readonly';
+            res.body = `${res.body}:${opts.body}`;
+            return res;
+        });
+        const res = await request({
+            path: '/ro-isolate',
+            method: 'POST',
+            headers: { 'content-type': 'text/plain' },
+            body: 'secret-req'
+        });
+        expect(log).toEqual([
+            { fn: 0, has: false, val: undefined },
+            { fn: 1, has: true, val: 'secret-req' }
+        ]);
+        expect(res.raw.toString()).toBe('resp:mutated-readonly');
+        expect(getReadonlyReqBytesInFlight()).toBe(0);
+    });
+
+    test('handles GET (empty string), binary POST, 204/binary responses, and 4MB Console truncation without duplicate collection', async () => {
+        // 1. GET without body -> requestOptions.body === ''
+        upstreamRoutes['/get-ref'] = (req, res) => {
+            res.writeHead(200, { 'content-type': 'text/plain' });
+            res.end('ok');
+        };
+        const getSeen = [];
+        responseHacks[0] = withBody((opts, res) => {
+            getSeen.push({ has: 'body' in opts, val: opts.body });
+            return res;
+        });
+        await request({ path: '/get-ref', method: 'GET' });
+        expect(getSeen).toEqual([{ has: true, val: '' }]);
+
+        // 2. Binary POST -> JSON response: requestOptions.body is undefined, response.body still rewritten
+        upstreamRoutes['/bin-req'] = (req, res) => {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end('{"ok":false}');
+        };
+        const binReqSeen = [];
+        responseHacks[0] = withBody((opts, res) => {
+            binReqSeen.push({ has: 'body' in opts, val: opts.body });
+            res.body = '{"ok":true}';
+            return res;
+        });
+        const rBin = await request({
+            path: '/bin-req',
+            method: 'POST',
+            headers: { 'content-type': 'application/octet-stream' },
+            body: Buffer.from([0, 1, 2, 255])
+        });
+        expect(binReqSeen).toEqual([{ has: false, val: undefined }]);
+        expect(rBin.raw.toString()).toBe('{"ok":true}');
+
+        // 3. JSON POST -> 204 No Content and image/png responses: requestOptions.body still offered for header edits
+        upstreamRoutes['/to-204'] = (req, res) => {
+            res.writeHead(204);
+            res.end();
+        };
+        responseHacks[0] = withBody((opts, res) => {
+            res.headers['x-echo-id'] = JSON.parse(opts.body).id;
+            return res;
+        });
+        const r204 = await request({
+            path: '/to-204',
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: '{"id":"req-204"}'
+        });
+        expect(r204.statusCode).toBe(204);
+        expect(r204.headers['x-echo-id']).toBe('req-204');
+
+        const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2]);
+        upstreamRoutes['/to-png'] = (req, res) => {
+            res.writeHead(200, { 'content-type': 'image/png', 'content-length': png.length });
+            res.end(png);
+        };
+        const rPng = await request({
+            path: '/to-png',
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: '{"id":"req-png"}'
+        });
+        expect(rPng.headers['x-echo-id']).toBe('req-png');
+        expect(rPng.raw.equals(png)).toBe(true);
+
+        // 4. 4MB POST (between 3MB Console cap and 8MB tap cap): hackResponse gets full 4MB, Console stores 3MB prefix
+        const fourMb = 'x'.repeat(4 * 1024 * 1024);
+        upstreamRoutes['/four-mb'] = (req, res) => {
+            res.writeHead(200, { 'content-type': 'text/plain' });
+            res.end('done');
+        };
+        let seenLen = 0;
+        responseHacks[0] = withBody((opts, res) => {
+            seenLen = opts.body.length;
+            res.body = `len=${seenLen}`;
+            return res;
+        });
+        const r4m = await request({
+            path: '/four-mb',
+            method: 'POST',
+            headers: { 'content-type': 'text/plain', 'content-length': fourMb.length },
+            body: fourMb
+        });
+        expect(seenLen).toBe(4 * 1024 * 1024);
+        expect(r4m.raw.toString()).toBe(`len=${4 * 1024 * 1024}`);
+        const storedReq = await waitForBody('/four-mb', 'reqBody');
+        const truncHead = '[Checkout-Proxy]Raw stream is too big: over 3mb...\n\n';
+        expect(storedReq.startsWith(truncHead)).toBe(true);
+        expect(storedReq.slice(truncHead.length).length).toBe(3 * 1024 * 1024);
+        expect(getReadonlyReqBytesInFlight()).toBe(0);
+    });
+
+    test('degrades requestOptions.body to undefined when > 8MB raw, > 32MB decoded, or > maxWaitMs while still rewriting response.body', async () => {
+        // 1. > 8MB raw request body
+        const nineMb = Buffer.alloc(9 * 1024 * 1024, 'b');
+        upstreamRoutes['/req-9mb'] = (req, res) => {
+            res.writeHead(200, { 'content-type': 'text/plain' });
+            res.end('ok');
+        };
+        const seen9m = [];
+        responseHacks[0] = withBody((opts, res) => {
+            seen9m.push(opts.body);
+            res.body = 'rewritten-9m';
+            return res;
+        });
+        const r9m = await request({
+            path: '/req-9mb',
+            method: 'POST',
+            headers: { 'content-type': 'text/plain', 'content-length': nineMb.length },
+            body: nineMb
+        });
+        expect(seen9m).toEqual([undefined]);
+        expect(r9m.raw.toString()).toBe('rewritten-9m');
+        const shown9m = await waitForBody('/req-9mb', 'reqBody');
+        expect(shown9m.startsWith('[Checkout-Proxy]Raw stream is too big: over 3mb...\n\n')).toBe(true);
+        expect(shown9m).not.toContain('Body modification ignored');
+        expect(getReadonlyReqBytesInFlight()).toBe(0);
+
+        // 2. Compressed request body <= 8MB raw that decompresses > 32MB (MAX_REWRITE_DECODED_BYTES)
+        const gzBomb = zlib.gzipSync(Buffer.alloc(36 * 1024 * 1024, 'a'));
+        upstreamRoutes['/req-bomb'] = (req, res) => {
+            res.writeHead(200, { 'content-type': 'text/plain' });
+            res.end('ok');
+        };
+        const seenBomb = [];
+        responseHacks[0] = withBody((opts, res) => {
+            seenBomb.push(opts.body);
+            res.body = 'rewritten-bomb';
+            return res;
+        });
+        const rBomb = await request({
+            path: '/req-bomb',
+            method: 'POST',
+            headers: { 'content-type': 'text/plain', 'content-encoding': 'gzip', 'content-length': gzBomb.length },
+            body: gzBomb
+        });
+        expect(seenBomb).toEqual([undefined]);
+        expect(rBomb.raw.toString()).toBe('rewritten-bomb');
+        expect(getReadonlyReqBytesInFlight()).toBe(0);
+
+        // 3. Slow request body exceeding mockRewriteWaitMs
+        mockRewriteWaitMs = 50;
+        upstreamRoutes['/req-slow-tap'] = (req, res) => {
+            res.writeHead(200, { 'content-type': 'text/plain' });
+            res.end('ok');
+        };
+        const seenSlow = [];
+        responseHacks[0] = withBody((opts, res) => {
+            seenSlow.push(opts.body);
+            res.body = 'rewritten-slow';
+            return res;
+        });
+        const slowReq = http.request({
+            host: '127.0.0.1',
+            port: proxyPort,
+            method: 'POST',
+            path: 'http://body-hack.test/req-slow-tap',
+            headers: { Host: 'body-hack.test', 'content-type': 'text/plain' }
+        });
+        const slowDone = new Promise((resolve, reject) => {
+            slowReq.on('response', (res) => {
+                const chunks = [];
+                res.on('data', (c) => chunks.push(c));
+                res.on('end', () => resolve(Buffer.concat(chunks).toString()));
+                res.on('error', reject);
+            });
+            slowReq.on('error', reject);
+        });
+        slowReq.write('first-');
+        await new Promise((r) => setTimeout(r, 90));
+        slowReq.end('second');
+        expect(await slowDone).toBe('rewritten-slow');
+        expect(seenSlow).toEqual([undefined]);
+        await expect(waitForBody('/req-slow-tap', 'reqBody')).resolves.toBe('first-second');
+        expect(getReadonlyReqBytesInFlight()).toBe(0);
+    });
+
+    test('independent readonly budget holds across TTFB, never starves response rewriting, and cleans up on abort', async () => {
+        mockReadonlyTotalBytes = 1000;
+        let releaseSlow1;
+        let slow1Arrived;
+        const waitSlow1 = new Promise((resolve) => {
+            slow1Arrived = resolve;
+        });
+        upstreamRoutes['/budget-1'] = (req, res) => {
+            slow1Arrived();
+            releaseSlow1 = () => {
+                res.writeHead(200, { 'content-type': 'text/plain' });
+                res.end('r1');
+            };
+        };
+        upstreamRoutes['/budget-2'] = (req, res) => {
+            res.writeHead(200, { 'content-type': 'text/plain' });
+            res.end('r2');
+        };
+
+        const seenByPath = {};
+        responseHacks[0] = withBody((opts, res) => {
+            seenByPath[opts.path] = opts.body;
+            res.body = `${res.body}-rewritten`;
+            return res;
+        });
+
+        // Req 1 holds 800 bytes in readonly budget while waiting on slow upstream TTFB
+        const p1 = request({
+            path: '/budget-1',
+            method: 'POST',
+            headers: { 'content-type': 'text/plain', 'content-length': 800 },
+            body: 'a'.repeat(800)
+        });
+        await waitSlow1;
+        expect(getReadonlyReqBytesInFlight()).toBe(800);
+
+        // Req 2 (500 bytes: 800 + 500 > 1000) degrades requestOptions.body to undefined,
+        // yet STILL rewrites its own response body (independent of the 256MB rewrite pool!)
+        const r2 = await request({
+            path: '/budget-2',
+            method: 'POST',
+            headers: { 'content-type': 'text/plain', 'content-length': 500 },
+            body: 'b'.repeat(500)
+        });
+        expect(seenByPath['/budget-2']).toBeUndefined();
+        expect(r2.raw.toString()).toBe('r2-rewritten');
+        await expect(waitForBody('/budget-2', 'reqBody')).resolves.toBe('b'.repeat(500));
+
+        // Release Req 1: it gets its 800-byte requestOptions.body and frees the readonly budget
+        releaseSlow1();
+        const r1 = await p1;
+        expect(seenByPath['/budget-1']).toBe('a'.repeat(800));
+        expect(r1.raw.toString()).toBe('r1-rewritten');
+        expect(getReadonlyReqBytesInFlight()).toBe(0);
+        expect(getBufferedBytesInFlight()).toBe(0);
+
+        // Client abort during slow TTFB releases readonly budget immediately
+        let abortArrived;
+        const waitAbortArrived = new Promise((resolve) => {
+            abortArrived = resolve;
+        });
+        upstreamRoutes['/abort-ttfb'] = (req, res) => {
+            abortArrived();
+            const timer = setTimeout(() => {
+                if (!res.destroyed) res.end('late');
+            }, 5000);
+            res.on('close', () => clearTimeout(timer));
+        };
+        const abortReq = http.request({
+            host: '127.0.0.1',
+            port: proxyPort,
+            method: 'POST',
+            path: 'http://body-hack.test/abort-ttfb',
+            headers: { Host: 'body-hack.test', 'content-type': 'text/plain', 'content-length': 400 }
+        });
+        abortReq.on('error', () => {});
+        abortReq.end('z'.repeat(400));
+        await waitAbortArrived;
+        expect(getReadonlyReqBytesInFlight()).toBe(400);
+        abortReq.destroy();
+        await new Promise((r) => setTimeout(r, 80));
+        expect(getReadonlyReqBytesInFlight()).toBe(0);
     });
 });

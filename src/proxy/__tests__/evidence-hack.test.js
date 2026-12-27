@@ -232,6 +232,10 @@ describe('injectEvidenceToolbarToBody: archive source and default config stay in
     test('compressToObject of useful-hack-functions.js equals the default-config entry', async () => {
         const archive = path.resolve(__dirname, '../../../hack-function-archieve/useful-hack-functions.js');
         const compressed = await compressToObject(fs.readFileSync(archive, 'utf8'));
-        expect(compressed[NAME]).toEqual(defaultConfig.reusableHackFunctions[NAME]);
+        const entry = defaultConfig.reusableHackFunctions.functions.find((fn) => fn.name === NAME);
+        expect(defaultConfig.configVersion).toBe(4);
+        expect(entry).toBeDefined();
+        expect([entry.description, entry.body]).toEqual(compressed[NAME]);
+        expect(entry.options).toEqual({ useBody: true });
     });
 });

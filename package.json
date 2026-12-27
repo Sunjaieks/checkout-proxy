@@ -1,6 +1,6 @@
 {
     "name": "checkout-proxy",
-    "version": "1.7.2",
+    "version": "1.8.0",
     "description": "HTTPS Proxy with dynamic certificate generation and host mapping",
     "main": "./out/main/main.js",
     "scripts": {
@@ -32,13 +32,13 @@
         "electron": "^44.13.0",
         "electron-builder": "^26.0.12",
         "electron-store": "^11.0.2",
-        "electron-vite": "^5.0.0",
+        "electron-vite": "^6.0.0",
         "jest": "^30.2.0",
         "node-forge": "^1.4.1",
         "playwright": "^1.61.0",
         "prettier": "^3.3.3",
         "socks": "^2.8.9",
-        "vite": "^6.3.5"
+        "vite": "^8.4.6"
     },
     "build": {
         "compression": "maximum",

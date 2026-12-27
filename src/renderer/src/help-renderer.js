@@ -1,4 +1,5 @@
 import { HELP_WINDOW_NAME } from '../../constant/constant.js';
+import { FindBarComponent } from './components/find-bar.js';
 
 function basicMarkdownToHtml(mdText) {
     // 1. Initialize state variables
@@ -196,6 +197,7 @@ async function loadHelpContent() {
         const markdownContentEl = document.getElementById('markdownContent');
         try {
             markdownContentEl.innerHTML = basicMarkdownToHtml(mdContent);
+            findBar.invalidate();
             // Add event listeners for external links
             document.querySelectorAll('.external-link').forEach((link) => {
                 link.addEventListener('click', (event) => {
@@ -219,9 +221,25 @@ async function loadHelpContent() {
     });
 }
 
+const findBar = new FindBarComponent({
+    searchRoot: document.getElementById('markdownContent'),
+    matchSelector: null,
+    debounceMs: 0,
+    showScrollbarMarks: true
+});
+
 document.addEventListener('keydown', (event) => {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
+        event.preventDefault();
+        findBar.open();
+        return;
+    }
     if (event.key === 'Escape') {
-        window.electronAPI.closeWindow(HELP_WINDOW_NAME);
+        if (findBar.isVisible()) {
+            findBar.close();
+        } else {
+            window.electronAPI.closeWindow(HELP_WINDOW_NAME);
+        }
     }
 });
 

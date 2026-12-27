@@ -1,20 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-// cloudcli (the AI Desktop server) opens every start with a synchronous
-// `execSync('npm show @cloudcli-ai/cloudcli version')` update check. It freezes the server's event loop
-// until the npm registry answers, so on a slow or filtered network the port is already listening yet
-// nothing responds for far longer than AI Desktop waits. The preload below makes that one call fail at
-// once (cloudcli ignores the failure) and takes itself out of NODE_OPTIONS again as soon as it loads,
-// so the agents and terminals cloudcli starts later never inherit it.
-
 export const CLOUDCLI_PRELOAD_FILE_NAME = 'cloudcli-preload.cjs';
+export const MIN_CLOUDCLI_NODE_MAJOR = 20;
 
 // Carries the exact NODE_OPTIONS fragment to remove, so the preload also leaves any options the
 // user's own shell profile added to NODE_OPTIONS in place.
 export const CLOUDCLI_PRELOAD_FRAGMENT_ENV = 'CHECKOUT_PROXY_PRELOAD_FRAGMENT';
 
 export const CLOUDCLI_PRELOAD_SOURCE = String.raw`'use strict';
+let nodeTooOld = false;
 try {
     const fragment = process.env.${CLOUDCLI_PRELOAD_FRAGMENT_ENV};
     delete process.env.${CLOUDCLI_PRELOAD_FRAGMENT_ENV};
@@ -23,17 +18,30 @@ try {
         if (remaining) process.env.NODE_OPTIONS = remaining;
         else delete process.env.NODE_OPTIONS;
     }
-    const childProcess = require('node:child_process');
-    const execSync = childProcess.execSync;
-    childProcess.execSync = function (command, ...rest) {
-        if (typeof command === 'string' && /^\s*npm\s+show\s+@cloudcli-ai\/cloudcli(\s|$)/.test(command)) {
-            throw new Error('cloudcli update check skipped by Checkout-Proxy');
-        }
-        return execSync.call(this, command, ...rest);
-    };
+    const major = parseInt(process.versions && process.versions.node, 10);
+    if (major > 0 && major < ${MIN_CLOUDCLI_NODE_MAJOR}) {
+        nodeTooOld = true;
+        console.error(
+            '❌ Default Node.js v' +
+                process.versions.node +
+                ' (' +
+                process.execPath +
+                ') is too old. AI Desktop requires Node.js v${MIN_CLOUDCLI_NODE_MAJOR} or newer.'
+        );
+    } else {
+        const childProcess = require('node:child_process');
+        const execSync = childProcess.execSync;
+        childProcess.execSync = function (command, ...rest) {
+            if (typeof command === 'string' && /^\s*npm\s+show\s+@cloudcli-ai\/cloudcli(\s|$)/.test(command)) {
+                throw new Error('cloudcli update check skipped by Checkout-Proxy');
+            }
+            return execSync.call(this, command, ...rest);
+        };
+    }
 } catch (ignored) {
     // A broken preload must never break the process it is loaded into.
 }
+if (nodeTooOld) process.exit(1);
 `;
 
 // NODE_OPTIONS reads a double-quoted value with backslash escapes, which also covers paths that
@@ -54,7 +62,21 @@ const writeFileIfChanged = (filePath, content) => {
 };
 
 /**
- * Make the Node process that `env` is spawned into load the cloudcli preload.
+ * Make the Node process spawned with `env` load the cloudcli preload script via `NODE_OPTIONS`
+ * (`--require`), writing the script into `directory` if needed.
+ *
+ * The preload runs during Node bootstrap (before cloudcli parses ES modules) and does three things:
+ * 1. Removes its own `--require` fragment from `NODE_OPTIONS` immediately so agents and terminals
+ *    spawned later by cloudcli never inherit it (while preserving any user-configured options).
+ * 2. Fails fast with a clear message if the default Node.js major version is below
+ *    `MIN_CLOUDCLI_NODE_MAJOR` (v20), preventing cryptic ESM startup crashes (e.g. missing `buffer.isUtf8`).
+ * 3. Makes cloudcli's synchronous startup `execSync('npm show @cloudcli-ai/cloudcli version')`
+ *    update check throw immediately (cloudcli ignores the failure) so a slow or filtered network
+ *    cannot freeze the server's event loop during startup.
+ *
+ * @param {NodeJS.ProcessEnv} env - Environment object to update in place.
+ * @param {string} directory - Directory (typically `userDataPath`) where `cloudcli-preload.cjs` is stored.
+ * @returns {string} Absolute path to the written preload script.
  */
 export const installCloudCliPreload = (env, directory) => {
     const preloadPath = path.join(directory, CLOUDCLI_PRELOAD_FILE_NAME);

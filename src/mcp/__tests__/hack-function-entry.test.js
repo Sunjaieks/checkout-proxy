@@ -1,25 +1,47 @@
 /**
  * Unit tests for the pure hack-function helpers behind `manage_hack_function`: building the
- * stored `[comment, minified]` entry and finding the rules that call a function.
+ * stored `{ name, description, body, options: { useBody } }` entry and finding the rules that
+ * call a function.
  */
 
 const { buildHackFunctionEntry, findHackFunctionReferences } = require('../hack-function-entry.js');
-const { getReusableHackFunctions } = require('../../util/sharedUtil.js');
+const { getReusableHackFunctions, WITH_BODY_HACK } = require('../../util/sharedUtil.js');
 
 describe('buildHackFunctionEntry', () => {
-    test('minifies an arrow definition into an entry the runtime instantiates and runs', async () => {
+    test('minifies an arrow definition into a v4 entry (default useBody: false) that the runtime instantiates and runs', async () => {
         const entry = await buildHackFunctionEntry({
             name: 'addHeader',
             usage: '/** Adds one request header. */',
             definition:
                 '(key, value) => (requestOptions) => {\n  requestOptions.headers[key] = value;\n  return requestOptions;\n}'
         });
-        expect(entry).toEqual([
-            '/** Adds one request header. */',
-            '(key,value)=>requestOptions=>{requestOptions.headers[key]=value;return requestOptions};'
-        ]);
-        const { addHeader } = getReusableHackFunctions({ addHeader: entry });
+        expect(entry).toEqual({
+            name: 'addHeader',
+            description: '/** Adds one request header. */',
+            body: '(key,value)=>requestOptions=>{requestOptions.headers[key]=value;return requestOptions};',
+            options: { useBody: false }
+        });
+        const { addHeader } = getReusableHackFunctions({ functions: [entry] });
+        expect(addHeader[WITH_BODY_HACK]).toBeUndefined();
         expect(addHeader('x-a', '1')({ headers: {} })).toEqual({ headers: { 'x-a': '1' } });
+    });
+
+    test('sets options.useBody: true when requested and marks the instantiated function', async () => {
+        const entry = await buildHackFunctionEntry({
+            name: 'rewriteText',
+            usage: '/** Rewrites body text. */',
+            definition: '(s) => (req, res) => ({ ...res, body: s })',
+            useBody: true
+        });
+        expect(entry.options).toEqual({ useBody: true });
+        const { rewriteText } = getReusableHackFunctions({ functions: [entry] });
+        expect(rewriteText[WITH_BODY_HACK]).toBe(true);
+    });
+
+    test('rejects a non-boolean useBody value', async () => {
+        await expect(
+            buildHackFunctionEntry({ name: 'f', usage: '/** u */', definition: 'a=>b=>b', useBody: 'true' })
+        ).rejects.toThrow(/"useBody" for "f" must be a boolean/);
     });
 
     test.each([
@@ -33,12 +55,12 @@ describe('buildHackFunctionEntry', () => {
     });
 
     test('wraps plain-text usage into a JSDoc block', async () => {
-        const [comment] = await buildHackFunctionEntry({
+        const entry = await buildHackFunctionEntry({
             name: 'f',
             usage: '  Line one\n\nLine two  ',
             definition: 'a=>b=>b'
         });
-        expect(comment).toBe('/**\n * Line one\n *\n * Line two\n */');
+        expect(entry.description).toBe('/**\n * Line one\n *\n * Line two\n */');
     });
 
     test.each([
@@ -76,6 +98,31 @@ describe('buildHackFunctionEntry', () => {
         await expect(
             buildHackFunctionEntry({ name: 'f', usage: '/** u */', definition: 'a=>a; const g = () => 1' })
         ).rejects.toThrow(/also declares: g/);
+    });
+
+    test.each([
+        ['single-level arrow', '(requestOptions) => requestOptions'],
+        ['single-level block arrow', '(requestOptions) => { return requestOptions; }'],
+        ['outer arrow returning function keyword', '() => function (req) { return req; }']
+    ])('rejects %s that does not return an arrow function', async (_label, definition) => {
+        await expect(buildHackFunctionEntry({ name: 'f', usage: '/** u */', definition })).rejects.toThrow(
+            /must be an arrow function that returns an arrow function/
+        );
+    });
+
+    test('accepts parameterless outer arrow and outer block returning an arrow function', async () => {
+        const simple = await buildHackFunctionEntry({
+            name: 'noArgs',
+            usage: '/** u */',
+            definition: '() => (requestOptions) => requestOptions'
+        });
+        expect(simple.name).toBe('noArgs');
+        const withBlock = await buildHackFunctionEntry({
+            name: 'withSetup',
+            usage: '/** u */',
+            definition: '() => { const tag = "x"; return (req, res) => res; }'
+        });
+        expect(withBlock.name).toBe('withSetup');
     });
 });
 

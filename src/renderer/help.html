@@ -8,6 +8,34 @@
             http-equiv="Content-Security-Policy"
         />
         <link href="./style/styles.css" rel="stylesheet" />
+        <link href="./style/find-bar.css" rel="stylesheet" />
+        <style>
+            html {
+                height: 100%;
+                overflow: hidden;
+            }
+            body {
+                height: 100%;
+                box-sizing: border-box;
+                overflow-y: scroll;
+            }
+            .container {
+                height: auto;
+            }
+            body::-webkit-scrollbar {
+                width: 12px;
+                background: transparent;
+            }
+            body::-webkit-scrollbar-thumb {
+                background-color: rgba(0, 0, 0, 0.28);
+                border-radius: 6px;
+                border: 3px solid transparent;
+                background-clip: content-box;
+            }
+            body::-webkit-scrollbar-thumb:hover {
+                background-color: rgba(0, 0, 0, 0.48);
+            }
+        </style>
     </head>
     <body style="padding: 0 15px 15px 15px">
         <div class="container" style="max-width: 800px">

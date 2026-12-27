@@ -17,7 +17,15 @@ const {
     movedIndex,
     resolveProfileIndex
 } = require('../sharedUtil.js');
-const { createHackFunction, EVIDENCE_TOOLBAR_HACK, hackFunctionName, WITH_BODY_HACK } = require('../sharedUtil.js');
+const {
+    createHackFunction,
+    EVIDENCE_TOOLBAR_HACK,
+    extractHackFunctionNameFromSource,
+    getReusableHackFunctions,
+    hackFunctionName,
+    markWithBodyHack,
+    WITH_BODY_HACK
+} = require('../sharedUtil.js');
 const { MCP_DEFAULT_HOST } = require('../../constant/constant.js');
 
 describe('checkProfile decorator', () => {
@@ -223,15 +231,108 @@ describe('resolveProfileIndex', () => {
     });
 });
 
-describe('createHackFunction: names ending with "Body"', () => {
-    const shared = (opts) => opts;
-    const env = {
-        editBody: (suffix) => (opts) => ({ ...opts, body: opts.body + suffix }),
-        headerOnly: () => (opts) => opts,
-        sharedBody: () => shared,
-        lowercasebody: () => (opts) => opts,
-        setBodyLengthHeader: () => (opts) => opts
+describe('checkConfig with reusableHackFunctions', () => {
+    const baseConfig = {
+        appPort: [18881],
+        profile: [{ name: 'p', proxy: {} }]
     };
+
+    test('accepts valid v4 reusableHackFunctions and omitted reusableHackFunctions', () => {
+        const valid = {
+            ...baseConfig,
+            reusableHackFunctions: {
+                functions: [
+                    {
+                        name: 'myHack',
+                        description: '/** doc */',
+                        body: 'a=>req=>req;',
+                        options: { useBody: true }
+                    },
+                    {
+                        name: 'noDocHack',
+                        description: '',
+                        body: '()=>req=>req;',
+                        options: { useBody: false }
+                    }
+                ]
+            }
+        };
+        expect(() => checkConfig(JSON.stringify(baseConfig))).not.toThrow();
+        expect(checkConfig(JSON.stringify(valid)).reusableHackFunctions).toEqual(valid.reusableHackFunctions);
+    });
+
+    test.each([
+        ['legacy v3 object map', { legacyFn: ['', 'a=>b=>b'] }, /Invalid reusableHackFunctions/],
+        ['array root', [], /Invalid reusableHackFunctions/],
+        ['non-array functions', { functions: {} }, /Invalid reusableHackFunctions/],
+        [
+            'duplicate function names',
+            {
+                functions: [
+                    { name: 'dup', description: '', body: '()=>x=>x', options: { useBody: false } },
+                    { name: 'dup', description: '', body: '()=>x=>x', options: { useBody: true } }
+                ]
+            },
+            /Duplicate hack function name "dup"/
+        ],
+        [
+            '__-prefixed sample name',
+            { functions: [{ name: '__hackRequestSample', description: '', body: '()=>x=>x', options: { useBody: false } }] },
+            /Must not start with "__"/
+        ],
+        [
+            'non-boolean options.useBody',
+            { functions: [{ name: 'fn', description: '', body: '()=>x=>x', options: { useBody: 'true' } }] },
+            /useBody.*boolean/
+        ],
+        [
+            'empty body',
+            { functions: [{ name: 'fn', description: '', body: '  ', options: { useBody: false } }] },
+            /body.*non-empty string/
+        ]
+    ])('rejects %s', (_label, reusableHackFunctions, error) => {
+        expect(() => checkConfig(JSON.stringify({ ...baseConfig, reusableHackFunctions }))).toThrow(error);
+    });
+});
+
+describe('extractHackFunctionNameFromSource', () => {
+    test('extracts name after JSDoc, multiple line comments, or no comment', () => {
+        expect(extractHackFunctionNameFromSource('/**\n * doc\n */\nconst myHack = (a) => (req) => req;')).toBe('myHack');
+        expect(extractHackFunctionNameFromSource('// line 1\n// line 2\nconst $fn_2 = () => (req) => {')).toBe('$fn_2');
+        expect(extractHackFunctionNameFromSource('const plain = () => (req) => req;')).toBe('plain');
+    });
+
+    test('returns empty string when declaration is missing or comment is unterminated', () => {
+        expect(extractHackFunctionNameFromSource('')).toBe('');
+        expect(extractHackFunctionNameFromSource('/* unterminated\nconst a = () => {}')).toBe('');
+        expect(extractHackFunctionNameFromSource('function legacy() {}')).toBe('');
+    });
+});
+
+describe('createHackFunction: options.useBody', () => {
+    const shared = (opts) => opts;
+    const env = getReusableHackFunctions({
+        functions: [
+            {
+                name: 'rewriteHtml',
+                description: '',
+                body: '(suffix) => (opts) => ({ ...opts, body: opts.body + suffix })',
+                options: { useBody: true }
+            },
+            {
+                name: 'legacyBody',
+                description: '',
+                body: '() => (opts) => opts',
+                options: { useBody: false }
+            },
+            {
+                name: 'headerOnly',
+                description: '',
+                body: '() => (opts) => opts',
+                options: { useBody: false }
+            }
+        ]
+    });
 
     test('the name is the leading identifier of the call', () => {
         expect(hackFunctionName("  editBody('x', 1)")).toBe('editBody');
@@ -239,35 +340,43 @@ describe('createHackFunction: names ending with "Body"', () => {
         expect(hackFunctionName('')).toBe('');
     });
 
-    test('only a name ending with "Body" (case-sensitive) is marked, and it still runs the function', () => {
-        const [edit, header, lower, inside, empty] = createHackFunction(env, [
-            "editBody('!')",
+    test('only a function with options.useBody: true is marked (independent of "Body" suffix), and it still runs', () => {
+        const [rewrite, legacyBody, header, empty] = createHackFunction(env, [
+            "rewriteHtml('!')",
+            'legacyBody()',
             'headerOnly()',
-            'lowercasebody()',
-            'setBodyLengthHeader()',
             ' '
         ]);
-        expect(edit[WITH_BODY_HACK]).toBe(true);
-        expect(edit({ body: 'a' }).body).toBe('a!');
+        expect(rewrite[WITH_BODY_HACK]).toBe(true);
+        expect(rewrite({ body: 'a' }).body).toBe('a!');
+        expect(legacyBody[WITH_BODY_HACK]).toBeUndefined();
         expect(header[WITH_BODY_HACK]).toBeUndefined();
-        expect(lower[WITH_BODY_HACK]).toBeUndefined();
-        expect(inside[WITH_BODY_HACK]).toBeUndefined();
         expect(empty({ a: 1 })).toEqual({ a: 1 });
         expect(empty[WITH_BODY_HACK]).toBeUndefined();
     });
 
-    test('the Evidence Mode toolbar called by its name is a usual "with body" function, marked as the toolbar', () => {
-        const toolbarEnv = { injectEvidenceToolbarToBody: () => (opts, res) => res, otherToolbarBody: () => shared };
-        const [toolbar, other] = createHackFunction(toolbarEnv, ['injectEvidenceToolbarToBody()', 'otherToolbarBody()']);
+    test('the Evidence Mode toolbar called by its name is marked as useBody and as the toolbar', () => {
+        const toolbarEnv = {
+            injectEvidenceToolbarToBody: markWithBodyHack(() => (opts, res) => res),
+            otherWithBody: markWithBodyHack(() => shared)
+        };
+        const [toolbar, other] = createHackFunction(toolbarEnv, ['injectEvidenceToolbarToBody()', 'otherWithBody()']);
         expect(toolbar[WITH_BODY_HACK]).toBe(true);
         expect(toolbar[EVIDENCE_TOOLBAR_HACK]).toBe(true);
         expect(other[WITH_BODY_HACK]).toBe(true);
         expect(other[EVIDENCE_TOOLBAR_HACK]).toBeUndefined();
     });
 
-    test('marking wraps the function instead of tagging a function that may be shared', () => {
-        const [marked] = createHackFunction(env, ['sharedBody()']);
+    test('marking wraps the inner function instead of tagging a function that may be shared', () => {
+        const sharedEnv = { sharedWithBody: markWithBodyHack(() => shared) };
+        const [marked] = createHackFunction(sharedEnv, ['sharedWithBody()']);
         expect(marked).not.toBe(shared);
         expect(shared[WITH_BODY_HACK]).toBeUndefined();
+    });
+
+    test('getReusableHackFunctions gracefully returns an empty object for outdated/missing shapes', () => {
+        expect(getReusableHackFunctions(null)).toEqual({});
+        expect(getReusableHackFunctions({})).toEqual({});
+        expect(getReusableHackFunctions({ legacyKey: ['', 'a=>b=>b'] })).toEqual({});
     });
 });

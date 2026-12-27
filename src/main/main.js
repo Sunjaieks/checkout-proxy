@@ -15,7 +15,6 @@ import {
 } from '../proxy/proxy-server.js';
 import DEFAULT_CONFIG from '../constant/default-config.json' with { type: 'json' };
 import {
-    checkConfig,
     checkGlobalSettings,
     checkProfile,
     compileProfileRouting,
@@ -47,7 +46,7 @@ import {
     logWarn
 } from '../util/nodeUtil.js';
 import { installCloudCliPreload, removeCloudCliPreload } from '../util/cloudcliPreload.js';
-import { removeNpmRunEnvironment } from '../util/npmRunEnvironment.js';
+import { applyInlineEnvPrefix, removeNpmRunEnvironment } from '../util/npmRunEnvironment.js';
 import { enableSystemCa } from '../util/systemCa.js';
 import { app, BrowserWindow, clipboard, dialog, ipcMain, powerMonitor, session, shell } from 'electron';
 import path from 'path';
@@ -79,8 +78,9 @@ import {
 import os from 'node:os';
 import http from 'node:http';
 import { spawn, execFileSync } from 'node:child_process';
-import { systemProxyManager } from '../proxy/system-proxy.js';
-import { compressToObject, restoreFromCompressedObject } from '../generator/generator.js';
+import { resolveSystemProxyHost, systemProxyManager } from '../proxy/system-proxy.js';
+import { checkAndValidateConfig, formatHackFunctionsList, minifyHackFunctionsList } from '../generator/generator.js';
+// import { upgradeConfigV3ToV4AndSave } from './migrate-config-v3-to-v4.js';
 import * as dns from 'node:dns';
 import crypto from 'node:crypto';
 import { createMultibyteDecoder, createMultibyteEncoder } from '@exodus/bytes/multi-byte.js';
@@ -235,6 +235,7 @@ function loadConfig() {
         if (fs.existsSync(configFilePath)) {
             const fileData = fs.readFileSync(configFilePath, 'utf-8');
             currentConfig[0] = JSON.parse(fileData);
+            // upgradeConfigV3ToV4AndSave(currentConfig[0], configFilePath);
             profileColors = getProfileColorArray(currentConfig[0]);
             logInfo('Configuration loaded from:', configFilePath);
         } else {
@@ -262,7 +263,7 @@ function loadConfig() {
 }
 
 function instantiateReusableFunction(newConfig) {
-    const copyiedreusableHackFunctions = JSON.parse(JSON.stringify(newConfig.reusableHackFunctions || {}));
+    const copyiedreusableHackFunctions = JSON.parse(JSON.stringify(newConfig.reusableHackFunctions || { functions: [] }));
     return getReusableHackFunctions(copyiedreusableHackFunctions);
 }
 
@@ -603,9 +604,15 @@ const clearSession = async () => {
     );
 };
 
+let isQuitting = false;
+
 app.on('will-quit', async (event) => {
-    // This is a final chance to stop servers if not already done
-    event.preventDefault(); // Prevent immediate quit
+    // Always prevent default first so a second quit trigger while cleanup is in flight waits
+    // for the first pass (which ends via `app.exit(0)` and never re-enters `will-quit`),
+    // rather than aborting cleanup or re-running `saveLastActiveProfile` with `-9`.
+    event.preventDefault();
+    if (isQuitting) return;
+    isQuitting = true;
     logInfo('Application is about to quit. Stopping servers...');
     await stopMcpServer();
     stopCloudCli();
@@ -623,7 +630,13 @@ app.on('will-quit', async (event) => {
         }).catch((e) => logError('Error stopping servers on quit:', e)),
         new Promise((resolve) => setTimeout(resolve, 5000))
     ]);
-    app.exit(); // Now actually exit
+    // Defer `app.exit(0)` by one tick and arm a short `process.exit(0)` fallback: on macOS,
+    // calling `app.exit()` from an async continuation after `event.preventDefault()` can leave
+    // the browser process parked in AppKit's idle runloop (`-[NSApplication run]`) even after
+    // all windows and servers have closed (electron-vite#899). `.unref()` ensures the fallback
+    // timer never delays a normal fast exit.
+    setImmediate(() => app.exit(0));
+    setTimeout(() => process.exit(0), 300).unref();
 });
 
 ipcMain.handle('get-app-version', () => {
@@ -760,7 +773,7 @@ ipcMain.on('open-config-editor', () => {
 
 ipcMain.handle('save-edited-config', async (event, newConfigJson) => {
     try {
-        const tempConfig = checkConfig(newConfigJson);
+        const tempConfig = checkAndValidateConfig(newConfigJson);
         await runProxyOp(async () => {
             currentConfig[0] = saveConfig(tempConfig);
             profileColors = getProfileColorArray(currentConfig[0]);
@@ -803,7 +816,7 @@ ipcMain.handle('import-config', async () => {
         try {
             const filePath = result.filePaths[0];
             const fileData = fs.readFileSync(filePath, 'utf-8');
-            const tempConfig = checkConfig(fileData);
+            const tempConfig = checkAndValidateConfig(fileData);
             await runProxyOp(async () => {
                 currentConfig[0] = saveConfig(tempConfig); // Overwrites the app's managed JSON and sends 'config-updated'
                 profileColors = getProfileColorArray(currentConfig[0]);
@@ -1118,8 +1131,8 @@ function ensureMcpController() {
         // registered at runtime; the factory map (default-config.json) is only used to mark
         // which of them are the shipped built-ins.
         getHackFunctions: () => ({
-            current: currentConfig[0]?.reusableHackFunctions ?? {},
-            factory: DEFAULT_CONFIG.reusableHackFunctions ?? {}
+            current: currentConfig[0]?.reusableHackFunctions ?? { functions: [] },
+            factory: DEFAULT_CONFIG.reusableHackFunctions ?? { functions: [] }
         }),
         // Start a profile (index -1 == Direct Connect) exactly like the UI does.
         start: async (index, toBeDecided) =>
@@ -1152,13 +1165,22 @@ function ensureMcpController() {
         // the commit, so nothing is written.
         saveHackFunctions: async ({ changes }) =>
             commitConfigChange((tempConfig, { oldActiveProfileIndex }) => {
-                const functions = { ...(tempConfig.reusableHackFunctions || {}) };
+                const existingList = Array.isArray(tempConfig.reusableHackFunctions?.functions)
+                    ? JSON.parse(JSON.stringify(tempConfig.reusableHackFunctions.functions))
+                    : [];
                 changes.forEach(({ action, name, entry }) => {
-                    if (action === 'remove') delete functions[name];
-                    else functions[name] = entry;
+                    const idx = existingList.findIndex((fn) => fn?.name === name);
+                    if (action === 'remove') {
+                        if (idx >= 0) existingList.splice(idx, 1);
+                    } else if (idx >= 0) {
+                        existingList[idx] = entry;
+                    } else {
+                        existingList.push(entry);
+                    }
                 });
-                getReusableHackFunctions(JSON.parse(JSON.stringify(functions)));
-                tempConfig.reusableHackFunctions = functions;
+                const nextReusable = { functions: existingList };
+                getReusableHackFunctions(JSON.parse(JSON.stringify(nextReusable)));
+                tempConfig.reusableHackFunctions = nextReusable;
                 return oldActiveProfileIndex >= -1;
             }, 'Error saving MCP hack function changes:')
     });
@@ -1522,19 +1544,19 @@ ipcMain.handle('open-reset-options', async () => {
     }
 });
 
-ipcMain.handle('minify-function', async (event, source) => {
+ipcMain.handle('minify-function', async (event, items) => {
     try {
-        const functionObject = await compressToObject(source);
-        return { success: true, content: functionObject };
+        const content = await minifyHackFunctionsList(items);
+        return { success: true, content };
     } catch (error) {
-        return { success: false, error: error.message };
+        return { success: false, error: error.message, failedIndex: error.failedIndex };
     }
 });
 
-ipcMain.handle('format-function', async (event, compressedObject) => {
+ipcMain.handle('format-function', async (event, reusableHackFunctions) => {
     try {
-        const formattedFunction = await restoreFromCompressedObject(compressedObject);
-        return { success: true, content: formattedFunction };
+        const { items, samples } = await formatHackFunctionsList(reusableHackFunctions);
+        return { success: true, items, samples };
     } catch (error) {
         return { success: false, error: error.message };
     }
@@ -1566,7 +1588,7 @@ ipcMain.handle('execute-reset-option', async (event, action, editedConfig) => {
                 message: 'Text area is restored from backup. You can now edit it or click [Save and Close].'
             };
         } else if (action === 2) {
-            const configObj = checkConfig(editedConfig);
+            const configObj = checkAndValidateConfig(editedConfig);
             fs.writeFileSync(userDefaultConfigFilePath, JSON.stringify(configObj, null, 2));
             logInfo('Current text is backed up to:', userDefaultConfigFilePath);
             return { success: true, message: 'Backup completed successfully.' };
@@ -1745,7 +1767,10 @@ ipcMain.handle('get-system-proxy-status', async () => {
 ipcMain.handle('toggle-system-proxy', async (event, enable) => {
     try {
         if (enable) {
-            await systemProxyManager.enableSystemProxy(currentConfig[0].listenOn || '127.0.0.1', currentConfig[0].appPort[0]);
+            await systemProxyManager.enableSystemProxy(
+                resolveSystemProxyHost(currentConfig[0].listenOn),
+                currentConfig[0].appPort[0]
+            );
         } else {
             await systemProxyManager.disableSystemProxy();
         }
@@ -1880,36 +1905,32 @@ class CloudCliStartSupersededError extends Error {
     }
 }
 
-// Launch the AI GUI command so it runs under the user's *default* Node — the one their
-// terminal uses — and NOT Electron's bundled Node. Electron's Node has a different ABI
-// (NODE_MODULE_VERSION), so cloudcli's native modules (built for the user's Node) crash
-// with a "compiled against a different Node.js version" error when run under Electron.
-//
-// On macOS/Linux we execute the command through a login + interactive shell so the user's
-// profile (e.g. nvm / Homebrew, usually configured in ~/.zshrc) loads and `node` resolves
-// to their default version — exactly as if they typed the command in Terminal.
+// Launch the AI GUI command under the user's default Node (not Electron's bundled Node,
+// whose NODE_MODULE_VERSION ABI differs from cloudcli's native modules). The preload script
+// checks that default Node is >= v20 before cloudcli loads and skips its blocking `npm show`
+// startup check.
 function spawnCloudCli(command) {
     const env = { ...process.env };
     delete env.ELECTRON_RUN_AS_NODE; // never let Electron's runtime act as `node`
-    // A dev build started by `npm run` carries npm_config_prefix & co.; without this cloudcli's in-UI update
-    // installs into the Node of that terminal instead of the one cloudcli runs on (see npmRunEnvironment.js).
     removeNpmRunEnvironment(env);
-    enableSystemCa(env); // cloudcli's in-UI update (`npm install -g`) must trust a corporate proxy's CA (see systemCa.js)
+    enableSystemCa(env);
     try {
-        installCloudCliPreload(env, userDataPath); // keeps cloudcli's `npm show` update check from stalling startup
+        installCloudCliPreload(env, userDataPath);
     } catch (e) {
         logWarn('Could not install the cloudcli preload; starting AI Desktop without it.', e);
     }
     const stdio = ['ignore', 'pipe', 'pipe'];
     if (process.platform === 'win32') {
-        return spawn(command, { shell: true, env, stdio });
+        const restCommand = applyInlineEnvPrefix(command, env);
+        if (!restCommand) throw new Error('AI Desktop command (guiCommand) has no executable to run.');
+        return spawn(restCommand, { shell: true, env, stdio, windowsHide: true });
     }
     const shell = process.env.SHELL || '/bin/zsh';
-    // Run the user's command via `env` so an inline env prefix (e.g. `SERVER_PORT=18887
-    // cloudcli`) is honored, and `exec` so the shell is replaced — a single PID to manage/kill.
-    // (`exec <VAR=val cmd>` would fail to apply the assignment, hence `exec env <command>`.)
-    const inner = `exec env ${command}`;
-    return spawn(shell, ['-ilc', inner], { env, stdio });
+    // Run simple commands via `exec env` so inline env prefixes apply after ~/.zshrc loads and
+    // the shell is replaced; `detached: true` gives the process its own process group so
+    // `killProcessTree` terminates it and any descendants atomically with a single SIGKILL.
+    const inner = /[|&;\n]/.test(command) ? command : `exec env ${command}`;
+    return spawn(shell, ['-ilc', inner], { env, stdio, detached: true });
 }
 
 // Spawn the AI GUI command and resolve only once its HTTP server is actually
@@ -1987,79 +2008,32 @@ function startCloudCli(command, port) {
     });
 }
 
-// Collect a process' descendants without relying on a process group, so `spawnCloudCli`
-// does not need `detached`. cloudcli normally `exec`s into a single PID, but if it ever
-// forks a helper this keeps the helper from being orphaned.
-// Windows has no pgrep and is handled by `taskkill /T` instead (see killProcessTree).
-function collectDescendantPids(pid) {
-    if (process.platform === 'win32') return [];
-    const found = [];
-    const walk = (parent) => {
-        let out = '';
-        try {
-            out = execFileSync('pgrep', ['-P', String(parent)], { encoding: 'utf8' });
-        } catch (e) {
-            return; // no children (pgrep exits 1) or pgrep unavailable
-        }
-        out.split('\n')
-            .map((line) => Number(line.trim()))
-            .filter((child) => Number.isInteger(child) && child > 0)
-            .forEach((child) => {
-                found.push(child);
-                walk(child);
-            });
-    };
-    walk(pid);
-    return found;
-}
-
-const isPidAlive = (pid) => {
-    try {
-        process.kill(pid, 0);
-        return true;
-    } catch (e) {
-        return e.code === 'EPERM'; // exists but owned by someone else
-    }
-};
-
-const signalPid = (pid, signal) => {
-    try {
-        process.kill(pid, signal);
-    } catch (e) {
-        /* already gone */
-    }
-};
-
-/**
- * Kill a process and everything it spawned, synchronously.
- *
- * On Windows the command runs under `cmd.exe` (`spawn(command, { shell: true })`), so
- * `child.kill()` would only take out the shell and leave cloudcli behind; `taskkill /T /F`
- * walks the tree and forces every process in it.
- *
- * On macOS/Linux SIGKILL is used deliberately rather than SIGTERM. `spawnCloudCli` launches
- * through an *interactive* shell (`zsh -ilc`) so the user's `~/.zshrc` (nvm, Homebrew) is
- * loaded — and an interactive shell sets SIGTERM to SIG_IGN. POSIX preserves SIG_IGN across
- * `exec`, so the cloudcli process the shell execs into inherits that and ignores SIGTERM
- * outright. Sending SIGTERM first and waiting would therefore only add a window in which the
- * still-running process can be re-detected and "reused" by `ensureCloudCli`'s port probe,
- * just before the delayed kill lands. SIGKILL cannot be ignored and settles it immediately.
- */
+// Kill the cloudcli process and any descendants synchronously. On POSIX `spawnCloudCli` sets
+// `detached: true` so `pid` is its process group ID and `-pid` terminates the entire tree
+// atomically (SIGKILL also cannot be ignored even though `zsh -i` sets SIGTERM to SIG_IGN).
 function killProcessTree(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return;
     if (process.platform === 'win32') {
         try {
-            execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' });
-        } catch (e) {
-            // taskkill exits non-zero when the process is already gone — nothing to do.
+            execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+        } catch {
+            // taskkill exits non-zero when the process is already gone.
         }
         return;
     }
-    // Children first, so a parent cannot outlive the walk and re-parent them.
-    [...collectDescendantPids(pid), pid].forEach((p) => signalPid(p, 'SIGKILL'));
+    try {
+        process.kill(-pid, 'SIGKILL');
+    } catch {
+        /* process group already gone */
+    }
+    try {
+        process.kill(pid, 'SIGKILL');
+    } catch {
+        /* already gone */
+    }
 }
 
-// Terminate the cloudcli process (and any helper it spawned). See killProcessTree for why
-// this is an immediate, forced kill rather than a graceful SIGTERM with a grace period.
+// Terminate the cloudcli process and any descendants immediately so a restart never races a dying server.
 function stopCloudCli() {
     if (!cloudcliProcess) return;
     const child = cloudcliProcess;
@@ -2069,9 +2043,7 @@ function stopCloudCli() {
     try {
         child.removeAllListeners('exit');
         killProcessTree(pid);
-        const survivors = process.platform === 'win32' ? [] : [pid, ...collectDescendantPids(pid)].filter(isPidAlive);
-        if (survivors.length > 0) logError(`cloudcli did not stop; still alive: ${survivors.join(', ')}.`);
-        else logInfo('cloudcli stopped.');
+        logInfo('cloudcli stopped.');
     } catch (e) {
         logError('Error stopping cloudcli:', e);
     }

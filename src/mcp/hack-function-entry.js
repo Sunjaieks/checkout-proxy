@@ -1,15 +1,15 @@
 /**
  * Pure helpers for the MCP `manage_hack_function` tool: turn an AI-supplied hack function
- * (name + usage comment + nested function expression) into the exact `[comment, minified]`
- * entry the app's own hack-function editor stores in `reusableHackFunctions`, and find the
- * fixed rules that call a function by name.
+ * (name + usage comment + nested function expression + optional useBody flag) into the exact
+ * `{ name, description, body, options: { useBody } }` entry stored in
+ * `reusableHackFunctions.functions`, and find the fixed rules that call a function by name.
  *
- * No Electron imports: the entry is built with the same `compressToObject` the editor uses
- * and proven callable with the same `createReusableFunction` the runtime uses, so a function
+ * No Electron imports: the entry is built with the same generator used by the editor and
+ * proven callable with the same `createReusableFunction` the runtime uses, so a function
  * that passes here instantiates exactly as one written in [Edit Config]->[hack functions].
  */
 
-import { compressToObject } from '../generator/generator';
+import { compressToObject, validateHackFunctionBodyAst } from '../generator/generator';
 import { createReusableFunction } from '../util/sharedUtil';
 
 const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
@@ -40,13 +40,13 @@ const toBlockComment = (usage) => {
 };
 
 /**
- * Build the stored `reusableHackFunctions` entry for one function.
+ * Build the stored `reusableHackFunctions.functions` entry for one function.
  *
- * @param {{ name: string, usage: string, definition: string }} fn
- * @returns {Promise<[string, string]>} `[usageComment, minifiedDefinition]`
+ * @param {{ name: string, usage: string, definition: string, useBody?: boolean }} fn
+ * @returns {Promise<{ name: string, description: string, body: string, options: { useBody: boolean } }>}
  * @throws {Error} with a message fit to show the caller when anything is invalid
  */
-export async function buildHackFunctionEntry({ name, usage, definition }) {
+export async function buildHackFunctionEntry({ name, usage, definition, useBody = false }) {
     if (typeof name !== 'string' || !IDENTIFIER.test(name)) {
         throw new Error(`Hack function name ${JSON.stringify(name)} is not a valid JavaScript identifier.`);
     }
@@ -61,6 +61,9 @@ export async function buildHackFunctionEntry({ name, usage, definition }) {
             `"definition" is required for "${name}": a nested function expression such as ` +
                 '"(a) => (requestOptions) => requestOptions".'
         );
+    }
+    if (typeof useBody !== 'boolean') {
+        throw new Error(`"useBody" for "${name}" must be a boolean (true or false).`);
     }
     const comment = toBlockComment(usage);
     const source = `${comment}\nconst ${name} = ${definition.trim()};`;
@@ -84,6 +87,7 @@ export async function buildHackFunctionEntry({ name, usage, definition }) {
         );
     }
     const [storedComment, minified] = compressed[name];
+    validateHackFunctionBodyAst(name, minified);
 
     let instance;
     try {
@@ -94,7 +98,14 @@ export async function buildHackFunctionEntry({ name, usage, definition }) {
     if (typeof instance !== 'function') {
         throw new Error(`"definition" of "${name}" does not evaluate to a function.`);
     }
-    return [storedComment, minified];
+    return {
+        name,
+        description: storedComment,
+        body: minified,
+        options: {
+            useBody
+        }
+    };
 }
 
 const escapeRegExp = (s) => s.replace(/[$]/g, '\\$&');

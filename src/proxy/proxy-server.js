@@ -70,10 +70,13 @@ import {
     MAX_REWRITE_WAIT_MS,
     planBodyRewrite,
     requestHasBody,
+    reserveReadonlyReqBytes,
     responseBodyRewritable,
     restoreEncodingHeaders,
     runHackChain,
-    transformBody
+    tapReadonlyStream,
+    transformBody,
+    wantsBody
 } from './body-rewriter.js';
 import { createMultibyteDecoder } from '@exodus/bytes/multi-byte.js';
 
@@ -458,8 +461,21 @@ const getSNICallback = (generateServerCertificate) => {
 // toolbar itself; it needs the body of HTML pages only.
 const responseHackChain = (ruleHacks, hasRule) => {
     if (!evidenceHack || !hasRule || (ruleHacks || []).some((fn) => fn?.[EVIDENCE_TOOLBAR_HACK])) return ruleHacks;
-    return [markWithBodyHack(evidenceHack, isTextHtmlContentType), ...(ruleHacks || [])];
+    const wrappedEvidence = markWithBodyHack(evidenceHack, isTextHtmlContentType);
+    // Tag the Evidence Mode wrapper so `responseChainWantsRequestBody` treats it identically to
+    // a manual `injectEvidenceToolbarToBody()` call and never taps request bodies for it.
+    wrappedEvidence[EVIDENCE_TOOLBAR_HACK] = true;
+    return [wrappedEvidence, ...(ruleHacks || [])];
 };
+
+// Decide at request time whether `mapping.hackResponse` contains at least one non-evidence
+// `useBody` function that may read `requestOptions.body`. Evidence Mode and the built-in
+// `injectEvidenceToolbarToBody` never read `requestOptions.body`, so they are exempt to avoid
+// tapping request bodies across all POST/PUT traffic when Evidence Mode is active.
+// Uses `wantsBody(fn, {})` rather than `fn[WITH_BODY_HACK] === true` so predicate-wrapped
+// functions (e.g. dynamic `markWithBodyHack(fn, predicate)` wrappers) are evaluated accurately.
+const responseChainWantsRequestBody = (ruleHacks) =>
+    (ruleHacks || []).some((fn) => !fn?.[EVIDENCE_TOOLBAR_HACK] && wantsBody(fn, {}));
 
 const processBypassCorsAndUserHackForOption = (requestOrigin, requestOptions, hackResponseFunctions) => {
     const preflightHeaders = {
@@ -787,6 +803,64 @@ export async function resolveStoredBody(stored) {
     }
 }
 
+const storeLazyConsoleStreamBuffer = (
+    logId,
+    bodyType,
+    buffer,
+    headers,
+    shouldLog,
+    { prefix = '', streamTooBig = false, timedOut = false } = {}
+) => {
+    if (!shouldLog || !logId) return;
+    const contentType = headers[findHeaderWithIgnoreCase(headers, 'content-type')];
+    const charset = parseCharset(contentType);
+    const contentEncoding = headers[findHeaderWithIgnoreCase(headers, 'content-encoding')];
+    const isCompressed = contentEncoding && !['identity', 'undefined', ''].includes(contentEncoding.toLowerCase());
+    storeBodyPayload(
+        logId,
+        bodyType,
+        {
+            __lazyBody: true,
+            buffer,
+            byteLength: buffer.byteLength,
+            isCompressed: Boolean(isCompressed),
+            contentEncoding: contentEncoding ? contentEncoding.toLowerCase() : '',
+            contentType: contentType || '',
+            charset: charset || null,
+            prefix,
+            streamTooBig,
+            timedOut: Boolean(timedOut)
+        },
+        shouldLog
+    );
+};
+
+// Copy at most `limit` bytes from `chunks` (plus optional `extraChunk`) into a standalone Buffer
+// so long-lived Console `bodyStorage` never retains a larger underlying ArrayBuffer via subarray().
+const sliceFirstBytes = (chunks, extraChunk, limit) => {
+    const parts = [];
+    let total = 0;
+    const append = (chunk) => {
+        if (!chunk || total >= limit) return;
+        const room = limit - total;
+        if (chunk.length > room) {
+            parts.push(chunk.subarray(0, room));
+            total = limit;
+        } else {
+            parts.push(chunk);
+            total += chunk.length;
+        }
+    };
+    for (const chunk of chunks || []) {
+        append(chunk);
+        if (total >= limit) break;
+    }
+    if (extraChunk && total < limit) append(extraChunk);
+    if (parts.length === 0) return Buffer.alloc(0);
+    if (parts.length === 1) return Buffer.from(parts[0]);
+    return Buffer.concat(parts, total);
+};
+
 // `prefix` is put in front of whatever is stored. `initialChunks` are bytes of this body that were
 // already read from `stream` (a body rewrite that gave up), collected before any further data.
 const collectBodyFromStream = (stream, headers, logId, bodyType, shouldLog, { prefix = '', initialChunks = [] } = {}) => {
@@ -803,9 +877,6 @@ const collectBodyFromStream = (stream, headers, logId, bodyType, shouldLog, { pr
         store(`[Checkout-Proxy]Unsupported charset(${charset})...`);
         return;
     }
-
-    const contentEncoding = headers[findHeaderWithIgnoreCase(headers, 'content-encoding')];
-    const isCompressed = contentEncoding && !['identity', 'undefined', ''].includes(contentEncoding.toLowerCase());
 
     const chunks = [];
     let streamTooBig = false;
@@ -840,26 +911,16 @@ const collectBodyFromStream = (stream, headers, logId, bodyType, shouldLog, { pr
         if (stored) return;
         stored = true;
         cleanup();
-        const buffer = Buffer.concat(chunks);
+        // Node's `Buffer.concat([singleBuf])` still allocates and copies a new Buffer; reuse
+        // `chunks[0]` directly on the common single-chunk path (e.g. `[prefetched.raw]`).
+        const buffer = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
         // Release chunk references early; actual decompression/charset decoding is deferred until viewed
         chunks.length = 0;
-        storeBodyPayload(
-            logId,
-            bodyType,
-            {
-                __lazyBody: true,
-                buffer,
-                byteLength: buffer.byteLength,
-                isCompressed: Boolean(isCompressed),
-                contentEncoding: contentEncoding ? contentEncoding.toLowerCase() : '',
-                contentType: contentType || '',
-                charset: charset || null,
-                prefix,
-                streamTooBig,
-                timedOut: Boolean(timedOut)
-            },
-            shouldLog
-        );
+        storeLazyConsoleStreamBuffer(logId, bodyType, buffer, headers, shouldLog, {
+            prefix,
+            streamTooBig,
+            timedOut: Boolean(timedOut)
+        });
     };
 
     const onData = (chunk) => {
@@ -1005,6 +1066,154 @@ const storeFinalBody = (logId, type, text, shouldLog) => {
     storeBodyData(logId, type, body, shouldLog);
 };
 
+// Manages the read-only request body offered to `hackResponse` (`options.useBody: true`):
+//  - Reuses already-decoded text from `hackRequest` (`setText`), or
+//  - Passively taps `clientReq` while it streams upstream (`startTap`), also feeding Console
+//    recording from the same single stream pass / Buffer to avoid duplicate collection.
+// Bytes remain accounted in the independent 128 MB readonly budget across upstream TTFB and are
+// guaranteed to be released when `consume()` finishes or when the request/response tears down.
+const createReqBodyForResponseHolder = () => {
+    let released = false;
+    let hasHeldText = false;
+    let heldText;
+    let textReservation = null;
+    let activeTap = null;
+    let tapCodec = null;
+    let consoleTimer = null;
+
+    const clearConsoleTimer = () => {
+        if (consoleTimer) {
+            clearTimeout(consoleTimer);
+            consoleTimer = null;
+        }
+    };
+
+    const release = () => {
+        if (released) return;
+        released = true;
+        clearConsoleTimer();
+        textReservation?.release();
+        textReservation = null;
+        activeTap?.release();
+        activeTap = null;
+        tapCodec = null;
+        heldText = undefined;
+        hasHeldText = false;
+    };
+
+    // Reuses already-decoded text from `hackRequest` (`prefetchedRequest` / `sendRewrittenRequest`)
+    // or `''` for body-less requests (0 bytes reserved -> always succeeds even if the 128 MB cap is full).
+    const setText = (text) => {
+        if (released || typeof text !== 'string') return;
+        const byteLen = Buffer.byteLength(text, 'utf8');
+        const res = reserveReadonlyReqBytes(byteLen);
+        if (!res.ok) return;
+        textReservation?.release();
+        textReservation = res;
+        heldText = text;
+        hasHeldText = true;
+    };
+
+    const startTap = (clientReq, headers, codec, logId, shouldLog) => {
+        if (released) return;
+        tapCodec = codec;
+        let consoleStored = !(shouldLog && logId);
+
+        const storeConsoleOnce = (buf, { streamTooBig = false, timedOut = false } = {}) => {
+            if (consoleStored) return;
+            consoleStored = true;
+            clearConsoleTimer();
+            storeLazyConsoleStreamBuffer(logId, 'reqBody', buf, headers, shouldLog, { streamTooBig, timedOut });
+        };
+
+        activeTap = tapReadonlyStream(clientReq, {
+            onEnd: (raw) => {
+                if (consoleStored) return;
+                const streamTooBig = raw.length > MAX_STREAM_SIZE;
+                // Share the exact same `raw` Buffer when <= 3 MB; copy only the 3 MB prefix when
+                // 3 MB < size <= 8 MB so long-lived `bodyStorage` never pins the 8 MB ArrayBuffer.
+                const consoleBuf = streamTooBig ? Buffer.from(raw.subarray(0, MAX_STREAM_SIZE)) : raw;
+                storeConsoleOnce(consoleBuf, { streamTooBig, timedOut: false });
+            },
+            onAbort: ({ chunks, size, extraChunk, reason }) => {
+                clearConsoleTimer();
+                if (consoleStored) return;
+                const totalWithExtra = size + (extraChunk ? extraChunk.length : 0);
+                if (reason === 'aborted') {
+                    // Client stream closed prematurely before 'end': store whatever arrived so far.
+                    storeConsoleOnce(sliceFirstBytes(chunks, null, MAX_STREAM_SIZE), {
+                        streamTooBig: size > MAX_STREAM_SIZE,
+                        timedOut: false
+                    });
+                } else if (reason === 'released') {
+                    // Transaction itself is tearing down; nothing left to record for Console.
+                    consoleStored = true;
+                } else if (totalWithExtra > MAX_STREAM_SIZE) {
+                    // Already past Console's 3 MB cap (e.g. > 8 MB `size` overflow): slice the
+                    // first 3 MB right away and avoid attaching any further stream listeners.
+                    storeConsoleOnce(sliceFirstBytes(chunks, extraChunk, MAX_STREAM_SIZE), {
+                        streamTooBig: true,
+                        timedOut: false
+                    });
+                } else {
+                    // Readonly 128 MB budget or short tap wait tripped before Console's 3 MB cap:
+                    // hand off the chunks already read to `collectBodyFromStream` without re-reading.
+                    consoleStored = true;
+                    collectBodyFromStream(clientReq, headers, logId, 'reqBody', shouldLog, {
+                        initialChunks: extraChunk ? [...chunks, extraChunk] : [...chunks]
+                    });
+                }
+            },
+            onError: (err) => {
+                clearConsoleTimer();
+                if (consoleStored) return;
+                consoleStored = true;
+                storeBodyData(logId, 'reqBody', `[Checkout-Proxy]Stream error(${err?.message})...`, shouldLog);
+            }
+        });
+
+        // Console's 20 s safety timeout (`BODY_COLLECT_TIMEOUT_MS`) is shorter than the tap's 30 s
+        // `MAX_REWRITE_WAIT_MS`, so snapshot chunks independently for Console if 20 s elapses first.
+        if (!consoleStored && !clientReq.readableEnded) {
+            consoleTimer = setTimeout(() => {
+                consoleTimer = null;
+                if (consoleStored || !activeTap) return;
+                const snap = activeTap.getSnapshot();
+                storeConsoleOnce(sliceFirstBytes(snap.chunks, null, MAX_STREAM_SIZE), {
+                    streamTooBig: snap.size > MAX_STREAM_SIZE,
+                    timedOut: true
+                });
+            }, BODY_COLLECT_TIMEOUT_MS);
+            consoleTimer.unref?.();
+        }
+    };
+
+    // Defer decompression & UTF-8/charset decoding until `proxyRes` arrives and `hackResponse` is
+    // actually about to run: keeps raw bytes off V8's string heap during TTFB and avoids wasted
+    // decode CPU if upstream fails or the client aborts. `finally { release(); }` frees both the
+    // raw Buffer and its 128 MB budget reservation before response streaming begins.
+    const consume = async ({ cancelIfUnread = false } = {}) => {
+        if (released) return undefined;
+        try {
+            if (hasHeldText) return heldText;
+            if (!activeTap || !tapCodec) return undefined;
+            const codec = tapCodec;
+            const { raw, overflow } = await activeTap.waitResult({ cancelIfUnread });
+            if (!raw || overflow) return undefined;
+            try {
+                const decoded = await decodeBody(raw, codec);
+                return decoded.text;
+            } catch {
+                return undefined;
+            }
+        } finally {
+            release();
+        }
+    };
+
+    return { setText, startTap, consume, release };
+};
+
 // Read and decode a body before a "with body" hack chain runs. Never rejects; resolves one of
 //   { unread: true, reason, chunks: [] }   not text: the stream is left untouched
 //   { overflow: true, reason, chunks }     too big / too slow: `chunks` were read, the rest is unread
@@ -1069,6 +1278,7 @@ const sendPrefetchedRequest = async ({
     chain,
     options,
     startProxyRequest,
+    reqBodyHolder,
     logId,
     shouldLog,
     logPrefix,
@@ -1103,6 +1313,11 @@ const sendPrefetchedRequest = async ({
         updateConsoleLogEntry(logId, { reqHeaders: options.headers }, shouldLog);
     }
     if (clientRes.destroyed || clientRes.writableEnded) return;
+    // Reuse the final text actually sent upstream for `hackResponse`'s read-only `requestOptions.body`:
+    // `settled.text` when the rewrite succeeded (including `''` for body = null), or the original
+    // decoded text when `hackRequest` threw/rolled back — zero re-collection or re-decoding.
+    const finalReqText = settled.text !== undefined ? settled.text : prefetched.decoded?.text;
+    if (finalReqText !== undefined) reqBodyHolder?.setText(finalReqText);
     startProxyRequest().end(settled.buffer);
 };
 
@@ -1198,6 +1413,7 @@ const sendRewrittenRequest = async ({
     plan,
     options,
     startProxyRequest,
+    reqBodyHolder,
     logId,
     shouldLog,
     logPrefix,
@@ -1230,13 +1446,18 @@ const sendRewrittenRequest = async ({
     chunks.length = 0;
     let body = raw;
     let finalText = null;
+    let decodedText;
     try {
-        const { buffer, text, changed } = await transformBody(raw, plan);
+        // Split `decodeBody` and `encodeBody` so `decodedText` is still preserved for `hackResponse`
+        // if re-encoding fails and the proxy falls back to forwarding the original raw bytes.
+        const decoded = await decodeBody(raw, plan.decode);
+        decodedText = decoded.text;
+        const { buffer, changed } = await encodeBody(decoded.text, decoded, plan.encode);
         options.headers = options.headers || {};
         if (changed) dropStaleRepresentationHeaders(options.headers);
         finalizeBodyHeaders(options.headers, buffer.length, { allowNoLength: true });
         body = buffer;
-        finalText = text;
+        finalText = decoded.text;
     } catch (err) {
         logError(`${logPrefix} request body rewrite failed: ${err?.message ?? String(err)}`);
         storeForwardedBody(clientReq, clientReq.headers, [raw], logId, 'reqBody', shouldLog, err?.message ?? String(err));
@@ -1247,6 +1468,9 @@ const sendRewrittenRequest = async ({
         updateConsoleLogEntry(logId, { reqHeaders: options.headers }, shouldLog);
     }
     if (clientRes.destroyed || clientRes.writableEnded) return;
+    // Reuse the already-decoded request body text for `hackResponse` without reading the stream twice.
+    const textForResp = finalText !== null ? finalText : decodedText;
+    if (textForResp !== undefined) reqBodyHolder?.setText(textForResp);
     startProxyRequest().end(body);
 };
 
@@ -2046,8 +2270,33 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                 const savedProxyUrl = usingUpstreamAgent ? options.proxyUrl : USE_NO_AGENT[0];
                 hackedOptions.proxyUrl = savedProxyUrl;
                 const consoleLogId = logRequestToConsole(hackedOptions, hackedOptions.protocol, recording, requestedAt);
-                // Set up request body collection (a rewritten body is stored once it is final)
-                if (!requestPlan && !prefetchedRequest) setupRequestBodyCollection(clientReq, consoleLogId, recording);
+
+                // Prepare read-only request body capture when a user `hackResponse` enables `useBody`.
+                // Binding `release()` to `clientRes` `'close'` guarantees the 128 MB readonly budget
+                // is reclaimed even if the client aborts mid-TTFB or upstream never responds.
+                const wantReqBodyInResponse = responseChainWantsRequestBody(mapping?.hackResponse);
+                const reqBodyHolder = wantReqBodyInResponse ? createReqBodyForResponseHolder() : null;
+                if (reqBodyHolder) {
+                    if (clientRes.destroyed) reqBodyHolder.release();
+                    else clientRes.once('close', () => reqBodyHolder.release());
+                }
+                const hasReqBody = requestHasBody(clientReq.headers);
+                const reqDecodeCodec =
+                    !requestPlan && !prefetchedRequest && reqBodyHolder ? decodeCodecOf(clientReq.headers).codec : null;
+                const willTapReqStream = Boolean(reqBodyHolder && hasReqBody && reqDecodeCodec);
+
+                // Single-pass request body collection: when `willTapReqStream` is true, skip
+                // `setupRequestBodyCollection` so `startTap` feeds both Console recording and
+                // `hackResponse` from one listener/Buffer. Body-less requests (e.g. GET) take the
+                // zero-listener `setText('')` fast path; binary/undecodable requests stay `undefined`.
+                if (!requestPlan && !prefetchedRequest) {
+                    if (willTapReqStream) {
+                        reqBodyHolder.startTap(clientReq, clientReq.headers, reqDecodeCodec, consoleLogId, recording);
+                    } else {
+                        setupRequestBodyCollection(clientReq, consoleLogId, recording);
+                        if (reqBodyHolder && !hasReqBody && reqDecodeCodec) reqBodyHolder.setText('');
+                    }
+                }
 
                 const httpOrHttps = options?.protocol === 'https' ? https : http;
                 const savedHttpOrHttps = options?.protocol;
@@ -2078,13 +2327,25 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                                 ? await readBodyForHacks(proxyRes, proxyRes.headers)
                                 : null;
                         if (prefetchedResponse?.streamError) {
+                            reqBodyHolder?.release();
                             const err = prefetchedResponse.streamError;
                             storeBodyData(consoleLogId, 'resBody', `[Checkout-Proxy]Stream error(${err?.message})...`, recording);
                             failBodyRead(clientRes, err, 'upstream response', logPrefix);
                             return;
                         }
+                        // Decode the captured request body (and immediately release its raw Buffer
+                        // and 128 MB budget slot). For `Expect: 100-continue`, `cancelIfUnread`
+                        // prevents hanging when upstream rejects early without sending 100 Continue.
+                        const expectHeader = clientReq.headers[findHeaderWithIgnoreCase(clientReq.headers, 'expect')];
+                        const reqBodyForResponse = reqBodyHolder
+                            ? await reqBodyHolder.consume({
+                                  cancelIfUnread: /100-continue/i.test(String(expectHeader || ''))
+                              })
+                            : undefined;
                         const responseChain = runHackChain(responseFns, originalResponse, (f, acc) => f(hackedOptions, acc), {
                             body: prefetchedResponse?.decoded?.text,
+                            requestOptions: hackedOptions,
+                            requestBody: reqBodyForResponse,
                             headers: proxyRes.headers,
                             onError: (err) => logError(`${logPrefix} hackResponse function failed:`, err)
                         });
@@ -2169,6 +2430,7 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                         }
                     });
                     proxyReq.on('error', (err) => {
+                        reqBodyHolder?.release();
                         updateConsoleLogEntry(consoleLogId, { code: 'failed' }, recording);
                         if (!clientRes.headersSent) {
                             clientRes.writeHead(502, { 'Content-Type': 'text/plain' });
@@ -2181,6 +2443,7 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                         }
                     });
                     const onTimeout = () => {
+                        reqBodyHolder?.release();
                         updateConsoleLogEntry(consoleLogId, { code: 'failed' }, recording);
                         if (!clientRes.headersSent) {
                             clientRes.writeHead(504, { 'Content-Type': 'text/plain' }); // Gateway Timeout
@@ -2209,11 +2472,15 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                         chain: requestChain,
                         options,
                         startProxyRequest,
+                        reqBodyHolder,
                         logId: consoleLogId,
                         shouldLog: recording,
                         logPrefix,
                         onPipelineDone: onRequestPipelineDone
-                    }).catch((e) => failRewrite(clientRes, null, e, logPrefix));
+                    }).catch((e) => {
+                        reqBodyHolder?.release();
+                        failRewrite(clientRes, null, e, logPrefix);
+                    });
                 } else if (requestPlan) {
                     sendRewrittenRequest({
                         clientReq,
@@ -2221,11 +2488,15 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                         plan: requestPlan,
                         options,
                         startProxyRequest,
+                        reqBodyHolder,
                         logId: consoleLogId,
                         shouldLog: recording,
                         logPrefix,
                         onPipelineDone: onRequestPipelineDone
-                    }).catch((e) => failRewrite(clientRes, null, e, logPrefix));
+                    }).catch((e) => {
+                        reqBodyHolder?.release();
+                        failRewrite(clientRes, null, e, logPrefix);
+                    });
                 } else {
                     pipeline(clientReq, startProxyRequest(), onRequestPipelineDone);
                 }
@@ -2430,8 +2701,33 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                 const savedProxyUrl = usingUpstreamAgent ? options.proxyUrl : USE_NO_AGENT[0];
                 hackedOptions.proxyUrl = savedProxyUrl;
                 const consoleLogId = logRequestToConsole(hackedOptions, hackedOptions.protocol, recording, requestedAt);
-                // Set up request body collection (a rewritten body is stored once it is final)
-                if (!requestPlan && !prefetchedRequest) setupRequestBodyCollection(clientReq, consoleLogId, recording);
+
+                // Prepare read-only request body capture when a user `hackResponse` enables `useBody`.
+                // Binding `release()` to `clientRes` `'close'` guarantees the 128 MB readonly budget
+                // is reclaimed even if the client aborts mid-TTFB or upstream never responds.
+                const wantReqBodyInResponse = responseChainWantsRequestBody(mapping?.hackResponse);
+                const reqBodyHolder = wantReqBodyInResponse ? createReqBodyForResponseHolder() : null;
+                if (reqBodyHolder) {
+                    if (clientRes.destroyed) reqBodyHolder.release();
+                    else clientRes.once('close', () => reqBodyHolder.release());
+                }
+                const hasReqBody = requestHasBody(clientReq.headers);
+                const reqDecodeCodec =
+                    !requestPlan && !prefetchedRequest && reqBodyHolder ? decodeCodecOf(clientReq.headers).codec : null;
+                const willTapReqStream = Boolean(reqBodyHolder && hasReqBody && reqDecodeCodec);
+
+                // Single-pass request body collection: when `willTapReqStream` is true, skip
+                // `setupRequestBodyCollection` so `startTap` feeds both Console recording and
+                // `hackResponse` from one listener/Buffer. Body-less requests (e.g. GET) take the
+                // zero-listener `setText('')` fast path; binary/undecodable requests stay `undefined`.
+                if (!requestPlan && !prefetchedRequest) {
+                    if (willTapReqStream) {
+                        reqBodyHolder.startTap(clientReq, clientReq.headers, reqDecodeCodec, consoleLogId, recording);
+                    } else {
+                        setupRequestBodyCollection(clientReq, consoleLogId, recording);
+                        if (reqBodyHolder && !hasReqBody && reqDecodeCodec) reqBodyHolder.setText('');
+                    }
+                }
 
                 const httpOrHttps = options?.protocol === 'http' ? http : https;
                 const savedHttpOrHttps = options?.protocol;
@@ -2463,13 +2759,25 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                                 ? await readBodyForHacks(proxyRes, proxyRes.headers)
                                 : null;
                         if (prefetchedResponse?.streamError) {
+                            reqBodyHolder?.release();
                             const err = prefetchedResponse.streamError;
                             storeBodyData(consoleLogId, 'resBody', `[Checkout-Proxy]Stream error(${err?.message})...`, recording);
                             failBodyRead(clientRes, err, 'upstream response', logPrefix);
                             return;
                         }
+                        // Decode the captured request body (and immediately release its raw Buffer
+                        // and 128 MB budget slot). For `Expect: 100-continue`, `cancelIfUnread`
+                        // prevents hanging when upstream rejects early without sending 100 Continue.
+                        const expectHeader = clientReq.headers[findHeaderWithIgnoreCase(clientReq.headers, 'expect')];
+                        const reqBodyForResponse = reqBodyHolder
+                            ? await reqBodyHolder.consume({
+                                  cancelIfUnread: /100-continue/i.test(String(expectHeader || ''))
+                              })
+                            : undefined;
                         const responseChain = runHackChain(responseFns, originalResponse, (f, acc) => f(hackedOptions, acc), {
                             body: prefetchedResponse?.decoded?.text,
+                            requestOptions: hackedOptions,
+                            requestBody: reqBodyForResponse,
                             headers: proxyRes.headers,
                             onError: (err) => logError(`${logPrefix} hackResponse function failed:`, err)
                         });
@@ -2554,6 +2862,7 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                         }
                     });
                     proxyReq.on('error', (err) => {
+                        reqBodyHolder?.release();
                         updateConsoleLogEntry(consoleLogId, { code: 'failed' }, recording);
                         const errorResponseHeaders = { 'Content-Type': 'text/plain' };
                         if (mapping?.bypassCors) {
@@ -2576,6 +2885,7 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                         }
                     });
                     const onTimeout = () => {
+                        reqBodyHolder?.release();
                         updateConsoleLogEntry(consoleLogId, { code: 'failed' }, recording);
                         if (!clientRes.headersSent) {
                             clientRes.writeHead(504, { 'Content-Type': 'text/plain' }); // Gateway Timeout
@@ -2604,11 +2914,15 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                         chain: requestChain,
                         options,
                         startProxyRequest,
+                        reqBodyHolder,
                         logId: consoleLogId,
                         shouldLog: recording,
                         logPrefix,
                         onPipelineDone: onRequestPipelineDone
-                    }).catch((e) => failRewrite(clientRes, null, e, logPrefix));
+                    }).catch((e) => {
+                        reqBodyHolder?.release();
+                        failRewrite(clientRes, null, e, logPrefix);
+                    });
                 } else if (requestPlan) {
                     sendRewrittenRequest({
                         clientReq,
@@ -2616,11 +2930,15 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                         plan: requestPlan,
                         options,
                         startProxyRequest,
+                        reqBodyHolder,
                         logId: consoleLogId,
                         shouldLog: recording,
                         logPrefix,
                         onPipelineDone: onRequestPipelineDone
-                    }).catch((e) => failRewrite(clientRes, null, e, logPrefix));
+                    }).catch((e) => {
+                        reqBodyHolder?.release();
+                        failRewrite(clientRes, null, e, logPrefix);
+                    });
                 } else {
                     pipeline(clientReq, startProxyRequest(), onRequestPipelineDone);
                 }

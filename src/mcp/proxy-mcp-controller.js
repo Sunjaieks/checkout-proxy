@@ -37,7 +37,7 @@ const ACTIVE_INDEX_DIRECT = -1;
 
 export const PROFILE_ACTIONS = Object.freeze(['add', 'edit', 'remove']);
 export const HACK_FUNCTION_ACTIONS = Object.freeze(['add', 'edit', 'remove']);
-const HACK_FUNCTION_CHANGE_KEYS = Object.freeze(['action', 'name', 'usage', 'definition']);
+const HACK_FUNCTION_CHANGE_KEYS = Object.freeze(['action', 'name', 'usage', 'definition', 'useBody']);
 // Each add/edit compiles and minifies on the Electron main thread, so one call is kept small.
 const MAX_HACK_FUNCTION_CHANGES = 20;
 
@@ -110,19 +110,23 @@ export const resolveProfileIndex = (profiles, profileRef) => {
 };
 
 /**
- * Read one `reusableHackFunctions` entry. An entry is either `[docComment, functionBody]`
- * — the shape the app's editor writes, where element 0 is reserved for the usage comment —
- * or a bare `functionBody` string with no documentation.
+ * Read the `functions` array out of a v4 `reusableHackFunctions` object (`{ functions: [...] }`).
+ */
+const getHackFunctionList = (container) => (Array.isArray(container?.functions) ? container.functions : []);
+
+/**
+ * Read one `reusableHackFunctions.functions` entry (`{ name, description, body, options: { useBody } }`).
  */
 const readHackEntry = (entry) => {
-    if (Array.isArray(entry)) {
-        const [doc, body] = entry;
-        return {
-            usage: typeof doc === 'string' ? doc.trim() : '',
-            definition: typeof body === 'string' ? body.trim() : ''
-        };
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        return { name: '', usage: '', definition: '', useBody: false };
     }
-    return { usage: '', definition: typeof entry === 'string' ? entry.trim() : '' };
+    return {
+        name: typeof entry.name === 'string' ? entry.name.trim() : '',
+        usage: typeof entry.description === 'string' ? entry.description.trim() : '',
+        definition: typeof entry.body === 'string' ? entry.body.trim() : '',
+        useBody: entry.options?.useBody === true
+    };
 };
 
 /**
@@ -131,23 +135,28 @@ const readHackEntry = (entry) => {
  *
  * Only functions present in the *live* configuration are listed — a built-in the user
  * deleted is not callable and must not be advertised. `factory` is the shipped
- * `default-config.json` map, used solely to mark which entries are built-ins.
+ * `default-config.json` `reusableHackFunctions` object, used solely to mark which entries
+ * are built-ins.
  *
- * An entry whose usage comment is missing or empty is reported with `usage: null` and
- * `doNotUse: true`. Its documentation is its contract, so without one there is no way to
- * know what arguments it takes; it is surfaced (rather than hidden) only so a client can
+ * An entry whose `description` comment is missing or empty is reported with `usage: null`
+ * and `doNotUse: true`. Its documentation is its contract, so without one there is no way
+ * to know what arguments it takes; it is surfaced (rather than hidden) only so a client can
  * see it exists and tell the user to document it.
  */
 export const describeHackFunctions = (current, factory) => {
-    const currentMap = current && typeof current === 'object' && !Array.isArray(current) ? current : {};
-    const factoryMap = factory && typeof factory === 'object' && !Array.isArray(factory) ? factory : {};
-    return Object.keys(currentMap).reduce((acc, name) => {
-        if (!name || !name.trim()) return acc;
-        const { usage, definition } = readHackEntry(currentMap[name]);
-        if (!definition) return acc; // no body -> nothing is registered at runtime
+    const currentList = getHackFunctionList(current);
+    const factoryNames = new Set(
+        getHackFunctionList(factory)
+            .map((f) => (typeof f?.name === 'string' ? f.name.trim() : ''))
+            .filter(Boolean)
+    );
+    return currentList.reduce((acc, item) => {
+        const { name, usage, definition, useBody } = readHackEntry(item);
+        if (!name || !definition) return acc; // no name or body -> nothing is registered at runtime
         acc.push({
             name,
-            builtIn: Object.prototype.hasOwnProperty.call(factoryMap, name),
+            builtIn: factoryNames.has(name),
+            useBody,
             usage: usage || null,
             definition,
             ...(usage ? {} : { doNotUse: true })
@@ -572,29 +581,33 @@ const buildToolDefinitions = () => [
         name: TOOL_NAMES.MANAGE_HACK_FUNCTION,
         description:
             "Add, edit or remove one or more NAMED reusable hack functions in the configuration's " +
-            '"reusableHackFunctions" — the only way to write that section. It never replaces the section as a ' +
+            '"reusableHackFunctions.functions" — the only way to write that section. It never replaces the section as a ' +
             'whole: every change names the one function it touches, and functions you do not name are left exactly ' +
-            'as stored. Pass "changes", an array of 1 to 20 items {action, name, usage?, definition?}; each name ' +
+            'as stored. Pass "changes", an array of 1 to 20 items {action, name, usage?, definition?, useBody?}; each name ' +
             'may appear only once per call. All changes are validated first and saved together in ONE atomic write ' +
-            '— if any change is invalid, nothing is saved. Each function is stored as [usage, definition]: "usage" ' +
-            'is its JSDoc contract (parameters, what it modifies, and a ready-to-paste call example — the only ' +
-            'thing that lets a rule call it correctly), "definition" is the NESTED function expression, e.g. ' +
-            '"(newHeaders) => (requestOptions) => requestOptions" for hackRequest or ' +
-            '"(from, to) => (requestOptions, response) => response" for hackResponse. The definition is validated ' +
-            '(it must compile and evaluate to a function) and minified before saving, so what is stored is not ' +
-            'byte-for-byte what you sent; the result reports the stored entry. action="add" creates a new function: ' +
-            '"name" must be a valid JavaScript identifier not starting with "__" and not already used, and both ' +
-            '"usage" and "definition" are required. action="edit" changes an existing function: give "usage", ' +
-            '"definition" or both — the part you omit keeps its stored value. action="remove" deletes an existing ' +
-            'function; pass only "name". PREREQUISITE CALLS: call "get_hack_function_guide" (signatures, data model, ' +
-            'body contract and the existing functions) and "get_configuration" (to find every rule that calls the ' +
-            'function) first, every time. PREFER EXISTING FUNCTIONS: never add a function when an existing ' +
-            'documented one, or any other field of a profile, already does the job — hacks are the last resort. ' +
-            'Editing or removing a function changes EVERY rule that calls it, across all profiles and ' +
-            'globalSettings.profileSet; a removed function that is still called breaks those profiles when they ' +
-            "start. ALWAYS GET THE USER'S EXPLICIT APPROVAL BEFORE CALLING THIS TOOL — it writes to their " +
+            '— if any change is invalid, nothing is saved. Each function is stored as ' +
+            '{name, description, body, options: {useBody}}: "usage" is stored as "description", its JSDoc contract ' +
+            '(parameters, what it modifies, and a ready-to-paste call example — the only thing that lets a rule call ' +
+            'it correctly), "definition" is stored as "body", a NESTED arrow function expression whose return value ' +
+            'MUST itself be an arrow function even when taking no initialization parameters, e.g. ' +
+            '"() => (requestOptions) => requestOptions" or "(newHeaders) => (requestOptions) => requestOptions" for ' +
+            'hackRequest and "() => (requestOptions, response) => response" or ' +
+            '"(from, to) => (requestOptions, response) => response" for hackResponse, and "useBody" is stored as ' +
+            '"options.useBody" (boolean, true ONLY when the function reads or modifies requestOptions.body / response.body). ' +
+            'The definition is validated (it must compile and evaluate to a function) and minified before saving, so what ' +
+            'is stored is not byte-for-byte what you sent; the result reports the stored entry. action="add" creates a new ' +
+            'function: "name" must be a valid JavaScript identifier not starting with "__" and not already used, both ' +
+            '"usage" and "definition" are required, and "useBody" defaults to false when omitted. action="edit" changes an ' +
+            'existing function: give "usage", "definition", "useBody" or any combination — the parts you omit keep their ' +
+            'stored values. action="remove" deletes an existing function; pass only "name". PREREQUISITE CALLS: call ' +
+            '"get_hack_function_guide" (signatures, data model, body contract and the existing functions) and ' +
+            '"get_configuration" (to find every rule that calls the function) first, every time. PREFER EXISTING FUNCTIONS: ' +
+            'never add a function when an existing documented one, or any other field of a profile, already does the job — ' +
+            'hacks are the last resort. Editing or removing a function changes EVERY rule that calls it, across all ' +
+            'profiles and globalSettings.profileSet; a removed function that is still called breaks those profiles when ' +
+            "they start. ALWAYS GET THE USER'S EXPLICIT APPROVAL BEFORE CALLING THIS TOOL — it writes to their " +
             'configuration file, the code runs against their live traffic, and there is no undo. YOU MUST SHOW THEM ' +
-            'FIRST, for every function in the call: for "add" the full new source (usage comment plus definition), ' +
+            'FIRST, for every function in the call: for "add" the full new source (usage comment, definition, and useBody), ' +
             'for "edit" the full new source AND a diff against the stored one, for "remove" the function being ' +
             'removed; in every case list the rules that reference it. Wait for the user to approve, then call. ' +
             'Every save stops the running proxy and restarts it with the new functions.',
@@ -633,11 +646,21 @@ const buildToolDefinitions = () => [
                             },
                             definition: {
                                 description:
-                                    'For "add" (required) and "edit" (optional): the nested arrow function expression ' +
-                                    'source, e.g. "(a) => (requestOptions) => requestOptions" (top-level "function" ' +
-                                    'keyword definitions are not allowed). Only the expression — no "const name =". ' +
-                                    'Not allowed for "remove".',
+                                    'For "add" (required) and "edit" (optional): a nested arrow function expression ' +
+                                    'whose return value is ALSO an arrow function (even when taking no initialization ' +
+                                    'parameters), e.g. "() => (requestOptions) => requestOptions" or ' +
+                                    '"(a) => (requestOptions) => requestOptions" (top-level "function" keyword ' +
+                                    'definitions and single-level arrow functions are not allowed). Only the ' +
+                                    'expression — no "const name =". Not allowed for "remove".',
                                 type: 'string'
+                            },
+                            useBody: {
+                                description:
+                                    'Optional boolean for "add" (defaults to false) and "edit" (keeps the stored ' +
+                                    'options.useBody when omitted): set to true ONLY when the function reads or ' +
+                                    'modifies requestOptions.body / response.body (stored as options.useBody). ' +
+                                    'Not allowed for "remove".',
+                                type: 'boolean'
                             }
                         },
                         required: ['action', 'name'],
@@ -655,10 +678,12 @@ const buildToolDefinitions = () => [
 // authors functions against the proxy's real contract rather than a remembered one.
 const HACK_FUNCTION_AUTHORING = Object.freeze({
     shape:
-        'A hack function is a NESTED arrow function expression (top-level "function" keyword definitions are not ' +
-        'allowed). The outer function receives the initArgs written in the rule and runs once, when the profile ' +
-        'starts; the inner function it returns runs on every matching request (hackRequest) or response ' +
-        '(hackResponse). Write new ones with "manage_hack_function".',
+        'A hack function MUST be a NESTED arrow function expression whose return value is itself an arrow function ' +
+        '— even when it takes no initialization parameters, e.g. "() => (requestOptions) => requestOptions" ' +
+        '(top-level "function" keyword definitions and single-level arrow functions are rejected). The outer arrow ' +
+        'function receives the initArgs written in the rule and runs once, when the profile starts; the inner arrow ' +
+        'function it returns runs on every matching request (hackRequest) or response (hackResponse). Write new ' +
+        'ones with "manage_hack_function".',
     hackRequest: {
         signature: '(...initArgs) => (requestOptions) => requestOptions',
         runs: 'Immediately before the request is sent to the target server. It must return the (modified) requestOptions.',
@@ -671,69 +696,77 @@ const HACK_FUNCTION_AUTHORING = Object.freeze({
             protocol: "'http' | 'https' — protocol used towards the target",
             proxyUrl: "string — upstream proxy URL, e.g. 'http://xx.yy.com:80' (null/empty = direct)",
             timeout: 'number — socket timeout in milliseconds, e.g. 5000',
-            body: 'string | undefined — the decoded request body, only for a function whose name ends with "Body"; see "bodyContract"'
+            body: 'string | undefined — the decoded request body, only for a function with options.useBody: true; see "bodyContract"'
         }
     },
     hackResponse: {
         signature: '(...initArgs) => (requestOptions, response) => response',
         runs: 'Immediately after the target server responds, before the response goes back to the browser. It must return the (modified) response.',
-        requestOptions: 'The same object hackRequest functions saw (without "body").',
+        requestOptions:
+            'The same object hackRequest functions saw; for a hackResponse function with options.useBody: true, requestOptions.body also holds the decoded request body (read-only).',
         response: {
             code: 'number — HTTP status code',
             headers: 'object — response headers',
-            body: 'string | undefined — the decoded response body, only for a function whose name ends with "Body"; see "bodyContract"'
+            body: 'string | undefined — the decoded response body, only for a function with options.useBody: true; see "bodyContract"'
         }
     },
     bodyContract: {
-        withBodyName:
-            'Only a hack function whose NAME ends with "Body" (case-sensitive, e.g. replaceTextInBody) receives and ' +
-            "may change a body. When a rule's hackRequest (or hackResponse) list calls at least one such function, " +
-            'the proxy first reads and decodes the whole body, then runs the list. Otherwise the list runs as soon ' +
-            'as the headers are known and the body is streamed untouched.',
+        useBody:
+            'Only a hack function with options.useBody: true (set via useBody: true in manage_hack_function, or the ' +
+            '"useBody" checkbox in [Edit Config] -> [hack functions]) receives and may change a body. When a rule\'s ' +
+            'hackRequest (or hackResponse) list calls at least one such function, the proxy first reads and decodes ' +
+            'the whole body, then runs the list (when only hackResponse uses useBody, the request itself still streams ' +
+            'upstream while a read-only copy is passively tapped for requestOptions.body). Otherwise the list runs as ' +
+            'soon as the headers are known and the body is streamed untouched.',
         where:
-            'The decoded body is the string requestOptions.body (hackRequest) / response.body (hackResponse). Edit it ' +
-            'directly inside the function and return the object; no callback is needed.',
+            'The decoded body is the string requestOptions.body (hackRequest) / response.body (hackResponse). In a ' +
+            'hackResponse function with options.useBody: true, requestOptions.body is also provided as a read-only ' +
+            'string (the final decoded request body sent upstream; mutations to it in hackResponse are ignored). Edit ' +
+            'the target body directly inside the function and return the object; no callback is needed.',
         values: {
             string: 'Replace the body with this string.',
             null: 'Remove the whole body.',
             undefined: 'Leave the body as it is (also when the field is deleted).'
         },
         otherFunctions:
-            'Functions of the same list whose names do not end with "Body" do NOT receive body (the field is absent / ' +
-            'undefined), and if they assign to body anyway the value is ignored and discarded.',
-        chaining:
-            'Functions run in array order; each "...Body" function finds the body as the previous "...Body" function left it.',
+            'Functions of the same list with options.useBody: false do NOT receive body (the field is absent / ' +
+            'undefined on both requestOptions and response), and if they assign to body anyway the value is ignored and discarded.',
+        chaining: 'Functions run in array order; each useBody function finds the body as the previous useBody function left it.',
         errors:
             'A function that throws is skipped (the error is logged) and the remaining functions still run. All body ' +
             'changes of that list are discarded (original bytes forwarded, Content-Encoding/charset restored) when a ' +
-            '"...Body" function throws or sets an invalid body (anything other than string, null or undefined, such ' +
-            'as a Buffer, object or Promise), or when a non-"...Body" function throws while the body was modified by ' +
-            'a "...Body" function. If a non-"...Body" function throws while the body is untouched, surviving ' +
+            'useBody function throws or sets an invalid body (anything other than string, null or undefined, such ' +
+            'as a Buffer, object or Promise), or when a non-useBody function throws while the body was modified by ' +
+            'a useBody function. If a non-useBody function throws while the body is untouched, surviving ' +
             "functions' changes (including header-only encoding/charset changes) still apply. Hack functions must be " +
             'synchronous.',
         timing:
-            'Reading the whole body first delays the request until the client has sent all of it, and the response ' +
-            'until the target server has sent all of it. End a name with "Body" only when the function really ' +
-            'changes bodies.',
+            'Reading the whole body first delays the request until the client has sent all of it (when hackRequest ' +
+            'uses useBody), and delays the response until the target server has sent all of it (when hackResponse uses ' +
+            'useBody). When only hackResponse uses useBody, request streaming is not delayed (a read-only copy is ' +
+            'tapped passively under an independent 128MB global budget). Set useBody: true only when the function really ' +
+            'reads or changes bodies.',
         appliesOnlyWhen:
             'body is offered only when the ORIGINAL body has no Content-Type or a text-like one (text/*, json, xml, ' +
             'javascript, form-urlencoded, graphql, svg...), its charset is absent, utf-8, euc-jp or iso-8859-1, it ' +
-            'decompresses (gzip/deflate/br/zstd) and decodes losslessly, it is at most 8MB raw and fully arrives within ' +
-            '30s. Otherwise body is undefined (check it before using it), any body set is ignored and the original ' +
-            'bytes are forwarded with their original Content-Encoding and charset.',
+            'decompresses (gzip/deflate/br/zstd) and decodes losslessly, it is at most 8MB raw (32MB decoded) and fully ' +
+            'arrives within 30s. Otherwise body is undefined (check it before using it), any body set is ignored and ' +
+            'the original bytes are forwarded with their original Content-Encoding and charset.',
         encoding:
             "The final body is re-encoded with the FINAL headers' charset and Content-Encoding, and Content-Length " +
             'is recalculated (chunked stays chunked); text the final charset cannot encode makes the change ' +
             'ignored. Changing only Content-Encoding or the charset in the headers also re-encodes the body (for any ' +
-            'function, "...Body" or not). When the bytes change, ETag / Last-Modified / content digests of the ' +
+            'function, useBody or not). When the bytes change, ETag / Last-Modified / content digests of the ' +
             'original are removed.',
         neverModified:
-            'Responses to HEAD requests and 204 / 206 / 304 responses have no body (body stays undefined in ' +
-            'hackResponse); a body change is also ignored when a hack changes the status code to one of them.',
+            'Responses to HEAD requests and 204 / 206 / 304 responses have no body (response.body stays undefined in ' +
+            'hackResponse, though requestOptions.body is still offered when decodable); a body change is also ignored ' +
+            'when a hack changes the status code to one of them.',
         visibility:
-            'The body field is removed from requestOptions before hackResponse functions see it. The Console shows ' +
-            'the final body; when a body change is ignored it shows a "Body modification ignored: <reason>" notice ' +
-            'followed by the original body that was forwarded.'
+            'In hackResponse, requestOptions.body is offered (read-only) only to functions with options.useBody: true ' +
+            'and is hidden from options.useBody: false functions; mutations to requestOptions.body inside hackResponse ' +
+            'are ignored. The Console shows the final body; when a body change is ignored it shows a "Body modification ' +
+            'ignored: <reason>" notice followed by the original body that was forwarded.'
     },
     calling:
         'Call a function from a fixed rule\'s "hackRequest" / "hackResponse" array as "functionName(initArgs)", ' +
@@ -743,12 +776,13 @@ const HACK_FUNCTION_AUTHORING = Object.freeze({
         name: 'replaceTextInBody',
         usage:
             '/**\n * Replace every occurrence of a string in the response body (use in hackResponse).\n' +
-            ' * Its name ends with "Body", so the proxy reads the whole response before calling it.\n' +
+            ' * Has options.useBody: true, so the proxy reads the whole response before calling it.\n' +
             ' * @param {string} from text to find\n * @param {string} to replacement text\n' +
             ' * @example "hackResponse": ["replaceTextInBody(\'stg.example.com\', \'prod.example.com\')"]\n */',
         definition:
             "(from, to) => (requestOptions, response) => { if (typeof response.body === 'string') " +
-            'response.body = response.body.split(from).join(to); return response; }'
+            'response.body = response.body.split(from).join(to); return response; }',
+        useBody: true
     }
 });
 
@@ -775,7 +809,7 @@ const errorResult = (message) => textResult({ ok: false, error: message }, true)
  *   - getUsageGuide(): the user guide (README) as a Markdown string (or null when unavailable)
  *   - start(index, toBeDecided): Promise<{ success, error? }>
  *   - stop(): Promise<{ success, error? }>
- *   - getHackFunctions(): { current, factory }  live and factory `reusableHackFunctions` maps
+ *   - getHackFunctions(): { current, factory }  live and factory `reusableHackFunctions` objects ({ functions: [...] })
  *   - saveProfile({ index, profileJson, asNew, globalSettingsJson }):
  *         Promise<{ success, error?, globalSettings? }>
  *       One atomic write covering both halves of a `manage_profile` call:
@@ -788,9 +822,10 @@ const errorResult = (message) => textResult({ ok: false, error: message }, true)
  *       else, `ai` included. When absent, globalSettings must be written back unchanged.
  *   - saveHackFunctions({ changes }): Promise<{ success, error? }>
  *       Persist already-validated `reusableHackFunctions` changes in ONE write. `changes` is
- *       `[{ action, name, entry }]` with unique names: `entry` is the `[comment, minified]`
- *       pair to store under `name` (add/edit), or null for remove. Functions not named are
- *       left untouched — the handler must never replace the map as a whole.
+ *       `[{ action, name, entry }]` with unique names: `entry` is the
+ *       `{ name, description, body, options: { useBody } }` object to store (add/edit), or
+ *       null for remove. Functions not named are left untouched — the handler must never
+ *       replace the section as a whole.
  * @returns {{ tools: Array, callTool: (name, args) => Promise<object>, getToolNames: () => string[] }}
  */
 export const createProxyMcpController = (handlers = {}) => {
@@ -986,7 +1021,8 @@ export const createProxyMcpController = (handlers = {}) => {
                 'A function\'s "usage" comment is its contract. NEVER use or suggest a function marked ' +
                 '"doNotUse": true (its "usage" is null) — you cannot know what arguments it takes, and guessing ' +
                 "breaks the user's traffic at runtime. If one of those is the only fit, tell the user to document " +
-                'it first in element [0] of its reusableHackFunctions entry, and propose nothing until they do.',
+                'it first in the "description" field of its reusableHackFunctions.functions entry (or in ' +
+                '[Edit Config] -> [hack functions]), and propose nothing until they do.',
             callingConvention: {
                 hackRequest: 'Runs immediately before the request is sent to the target server; modifies requestOptions.',
                 hackResponse: 'Runs immediately after the target server responds; modifies the response.',
@@ -1009,9 +1045,9 @@ export const createProxyMcpController = (handlers = {}) => {
      * Validate one `manage_hack_function` change against the stored functions and build the
      * entry to store. Returns `{ action, name, entry }` or `{ error }`; nothing is saved here.
      */
-    const prepareHackFunctionChange = async (change, currentMap) => {
+    const prepareHackFunctionChange = async (change, currentByName) => {
         if (!change || typeof change !== 'object' || Array.isArray(change)) {
-            return { error: 'each change must be an object {action, name, usage?, definition?}.' };
+            return { error: 'each change must be an object {action, name, usage?, definition?, useBody?}.' };
         }
         const unknownKeys = Object.keys(change).filter((key) => !HACK_FUNCTION_CHANGE_KEYS.includes(key));
         if (unknownKeys.length > 0) {
@@ -1032,7 +1068,10 @@ export const createProxyMcpController = (handlers = {}) => {
         if (notString.length > 0) {
             return { error: `${notString.map((k) => `"${k}"`).join(', ')} must be strings.` };
         }
-        const exists = Object.prototype.hasOwnProperty.call(currentMap, name);
+        if (given('useBody') && typeof change.useBody !== 'boolean') {
+            return { error: '"useBody" must be a boolean (true or false).' };
+        }
+        const exists = Object.prototype.hasOwnProperty.call(currentByName, name);
         if (action === 'add') {
             if (exists) return { error: `hack function "${name}" already exists. Use action "edit" to change it.` };
             if (!given('usage') || !change.usage.trim() || !given('definition') || !change.definition.trim()) {
@@ -1044,18 +1083,19 @@ export const createProxyMcpController = (handlers = {}) => {
                     `hack function not found: ${JSON.stringify(name)}. Call "get_hack_function_guide" to see the ` +
                     'existing functions.'
             };
-        } else if (action === 'edit' && !given('usage') && !given('definition')) {
-            return { error: 'action "edit" needs "usage", "definition" or both; the part you omit is kept.' };
-        } else if (action === 'remove' && (given('usage') || given('definition'))) {
-            return { error: 'action "remove" takes only "name"; "usage" and "definition" are not used.' };
+        } else if (action === 'edit' && !given('usage') && !given('definition') && !given('useBody')) {
+            return { error: 'action "edit" needs "usage", "definition" or "useBody"; the part you omit is kept.' };
+        } else if (action === 'remove' && (given('usage') || given('definition') || given('useBody'))) {
+            return { error: 'action "remove" takes only "name"; "usage", "definition" and "useBody" are not used.' };
         }
         if (action === 'remove') return { action, name, entry: null };
-        const stored = exists ? readHackEntry(currentMap[name]) : { usage: '', definition: '' };
+        const stored = exists ? readHackEntry(currentByName[name]) : { usage: '', definition: '', useBody: false };
         try {
             const entry = await buildHackFunctionEntry({
                 name,
                 usage: given('usage') ? change.usage : stored.usage,
-                definition: given('definition') ? change.definition : stored.definition
+                definition: given('definition') ? change.definition : stored.definition,
+                useBody: given('useBody') ? change.useBody : stored.useBody
             });
             return { action, name, entry };
         } catch (e) {
@@ -1078,14 +1118,14 @@ export const createProxyMcpController = (handlers = {}) => {
         if (unknownArgs.length > 0) {
             return errorResult(
                 `Unknown argument(s) ${unknownArgs.map((k) => `"${k}"`).join(', ')}. This tool takes only ` +
-                    '"changes": an array of {action, name, usage?, definition?}, each changing ONE named function. ' +
+                    '"changes": an array of {action, name, usage?, definition?, useBody?}, each changing ONE named function. ' +
                     'reusableHackFunctions cannot be replaced as a whole. Nothing was saved.'
             );
         }
         const { changes } = args;
         if (!Array.isArray(changes) || changes.length === 0) {
             return errorResult(
-                'Argument "changes" is required: a non-empty array of {action, name, usage?, definition?}, each ' +
+                'Argument "changes" is required: a non-empty array of {action, name, usage?, definition?, useBody?}, each ' +
                     'changing ONE named function. Nothing was saved.'
             );
         }
@@ -1096,8 +1136,11 @@ export const createProxyMcpController = (handlers = {}) => {
             );
         }
 
-        const current = getHackFunctionMaps().current;
-        const currentMap = current && typeof current === 'object' && !Array.isArray(current) ? current : {};
+        const currentByName = getHackFunctionList(getHackFunctionMaps().current).reduce((acc, item) => {
+            const name = typeof item?.name === 'string' ? item.name.trim() : '';
+            if (name) acc[name] = item;
+            return acc;
+        }, Object.create(null));
         const prepared = [];
         const seen = new Set();
         for (const [i, change] of changes.entries()) {
@@ -1105,7 +1148,7 @@ export const createProxyMcpController = (handlers = {}) => {
                 change && typeof change.name === 'string' && change.name.trim()
                     ? `changes[${i}] ("${change.name.trim()}")`
                     : `changes[${i}]`;
-            const result = await prepareHackFunctionChange(change, currentMap);
+            const result = await prepareHackFunctionChange(change, currentByName);
             if (result.error) return errorResult(`${label}: ${result.error} Nothing was saved.`);
             if (seen.has(result.name)) {
                 return errorResult(

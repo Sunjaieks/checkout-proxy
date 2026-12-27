@@ -76,8 +76,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getAppVersion: () => ipcRenderer.invoke('get-app-version'),
     closeWindow: (windowName) => ipcRenderer.send('close-window', windowName),
 
-    minifyFunction: (formattedFunctionString) => ipcRenderer.invoke('minify-function', formattedFunctionString),
-    formatFunction: (minifiedFunctionString) => ipcRenderer.invoke('format-function', minifiedFunctionString),
+    minifyFunction: (items) => ipcRenderer.invoke('minify-function', items),
+    formatFunction: (reusableHackFunctions) => ipcRenderer.invoke('format-function', reusableHackFunctions),
 
     // Update-related
     onUpdateAvailable: (callback) => ipcRenderer.on('update-available', (_event, updateInfo) => callback(updateInfo)),

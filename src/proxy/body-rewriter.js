@@ -1,14 +1,17 @@
 /**
  * Body rewriting for hack functions.
  *
- * Only a hack function marked "with body" (its name ends with "Body") receives and may change a
+ * Only a hack function marked "with body" (options.useBody: true) receives and may change a
  * body. When a chain holds one, the whole body is read and decoded BEFORE the chain runs, and each
- * "with body" function finds it as a string in `requestOptions.body` / `response.body`. After a
- * "with body" function the field means
+ * "with body" function finds it as a string in `requestOptions.body` / `response.body`. In a
+ * `hackResponse` chain, each "with body" function also receives the decoded request body (read-only)
+ * in `requestOptions.body`; mutations to `requestOptions.body` inside `hackResponse` are ignored.
+ * After a "with body" function the mutable `body` field means
  *   - a string             -> the body is replaced by it
  *   - null                 -> the body is removed
  *   - undefined / deleted  -> unchanged by this function
- * Other functions in the chain do not receive `body`, and any value they assign to it is discarded.
+ * Other functions in the chain do not receive `body` (on either `requestOptions` or `response`),
+ * and any value they assign to it is discarded.
  * Without a "with body" function the chain runs as soon as the headers are known and the body is
  * streamed untouched.
  * The body is only offered when the ORIGINAL body is one the Console can display (same
@@ -27,6 +30,13 @@ import { isDisplayableContentType, isSupportedCharset, parseCharset, parseMetaCh
 export const MAX_REWRITE_RAW_BYTES = 8 * 1024 * 1024;
 // Raw bytes buffered across ALL rewrites in flight; past it new chunks fall back to streaming.
 export const MAX_REWRITE_TOTAL_BYTES = 256 * 1024 * 1024;
+// Independent global raw-byte cap for read-only request bodies tapped/retained for `hackResponse`
+// (separate from the 256 MB `MAX_REWRITE_TOTAL_BYTES` rewrite pool -> 384 MB combined capacity).
+// Keeping this budget isolated matters because read-only request bodies stay reserved across the
+// entire upstream TTFB wait (seconds, vs milliseconds for stream reads): sharing the 256 MB pool
+// would allow slow upstream POSTs to starve unrelated response rewrites and even self-starve
+// `collectStream(proxyRes)` when the response arrives before `requestOptions.body` can be released.
+export const MAX_READONLY_REQ_TOTAL_BYTES = 128 * 1024 * 1024;
 // Decompression output cap, so a small compressed body cannot expand without bound.
 export const MAX_REWRITE_DECODED_BYTES = 32 * 1024 * 1024;
 // A body still arriving after this long (streamed HTML, long polling) is streamed instead.
@@ -51,6 +61,7 @@ const NOT_REWRITABLE_STATUS = new Set([204, 206, 304]);
 const STALE_AFTER_REWRITE = ['etag', 'last-modified', 'content-md5', 'digest', 'content-digest', 'repr-digest'];
 const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 let bufferedBytesInFlight = 0;
+let readonlyReqBytesInFlight = 0;
 
 const headerValue = (headers, name) => {
     const value = headers?.[findHeaderWithIgnoreCase(headers, name)];
@@ -102,7 +113,10 @@ const bodyValueError = (value) => {
  * Run a hack chain exactly like the former `reduce`. `body` is the decoded original body when the
  * chain may change it (undefined otherwise): it is put in the `body` field ONLY before each "with
  * body" function (other functions do not receive `body`, and any value they assign to it is
- * discarded). The field never leaves the chain. Returns
+ * discarded). When `requestOptions` and `requestBody` are provided (used by `hackResponse`),
+ * `requestOptions.body` is exposed read-only ONLY to "with body" functions; any mutation to it is
+ * ignored and restored/cleaned up before subsequent functions and on exit. Neither `body` field
+ * ever leaves the chain. Returns
  *   result     the chain's result, without `body`
  *   body       the final body (string or null) when it was offered, otherwise undefined
  *   error      why the body change must be ignored: a "with body" function set an invalid value or
@@ -110,8 +124,10 @@ const bodyValueError = (value) => {
  *              skipped and `onError` receives what it threw)
  *   attempted  a "with body" function set a body although none was offered
  */
-export const runHackChain = (fns, initial, invoke, { body, headers, onError } = {}) => {
+export const runHackChain = (fns, initial, invoke, { body, requestOptions, requestBody, headers, onError } = {}) => {
     const offered = body !== undefined;
+    const hasReqOptions = Boolean(requestOptions && typeof requestOptions === 'object');
+    const reqBodyOffered = hasReqOptions && requestBody !== undefined;
     let current = body;
     let error = null;
     let thrown = null;
@@ -122,6 +138,13 @@ export const runHackChain = (fns, initial, invoke, { body, headers, onError } = 
         if (acc && typeof acc === 'object') {
             if (offered && canAccessBody) acc.body = current;
             else delete acc.body;
+        }
+        // Re-apply or delete `requestOptions.body` on every step: hides it from `useBody: false`
+        // functions and restores the true read-only value if an earlier `hackResponse` function
+        // mutated or deleted `requestOptions.body` (even if that function then threw).
+        if (hasReqOptions) {
+            if (reqBodyOffered && canAccessBody) requestOptions.body = requestBody;
+            else delete requestOptions.body;
         }
         try {
             acc = invoke(fn, acc);
@@ -141,6 +164,10 @@ export const runHackChain = (fns, initial, invoke, { body, headers, onError } = 
         else error = error || bodyValueError(value);
     }
     if (acc && typeof acc === 'object') delete acc.body;
+    // `requestOptions.body` is intentionally never read back after `invoke` and is stripped on exit:
+    // the request was already sent upstream, so mutations to it in `hackResponse` must not mark
+    // `attempted` or `error` on the response body rewrite.
+    if (hasReqOptions) delete requestOptions.body;
     // `error` causes the caller to discard the body rewrite, restore encoding/charset headers, and show a
     // "Body modification ignored" notice in the Console:
     // - A throw from a non-body function while the body is untouched (current === body) must not set `error`,
@@ -398,3 +425,175 @@ export const collectStream = (stream, { maxBytes = MAX_REWRITE_RAW_BYTES, maxWai
     });
 
 export const getBufferedBytesInFlight = () => bufferedBytesInFlight;
+
+export const getReadonlyReqBytesInFlight = () => readonlyReqBytesInFlight;
+
+/**
+ * Reserve `byteLength` against the independent read-only request-body budget
+ * (`MAX_READONLY_REQ_TOTAL_BYTES`) so retained request bodies stay bounded across slow upstream
+ * TTFB waits without competing with `MAX_REWRITE_TOTAL_BYTES`.
+ */
+export const reserveReadonlyReqBytes = (byteLength, maxTotalBytes = MAX_READONLY_REQ_TOTAL_BYTES) => {
+    if (!byteLength || byteLength <= 0) {
+        return { ok: true, release: () => {} };
+    }
+    if (readonlyReqBytesInFlight + byteLength > maxTotalBytes) {
+        return { ok: false, release: () => {} };
+    }
+    readonlyReqBytesInFlight += byteLength;
+    let released = false;
+    return {
+        ok: true,
+        release: () => {
+            if (released) return;
+            released = true;
+            readonlyReqBytesInFlight -= byteLength;
+        }
+    };
+};
+
+/**
+ * Passively tap a readable stream for read-only request-body reference in `hackResponse` without
+ * ever calling `stream.pause()` (the stream continues piping upstream at full speed).
+ *
+ * Unlike `collectStream`, reserved bytes remain accounted in `readonlyReqBytesInFlight` even after
+ * `'end'` (across upstream TTFB) until the caller invokes `release()`. On overflow (`size`,
+ * `budget`, `timeout`), stream `'error'`, or premature `'close'`, listeners are detached and
+ * reserved bytes are freed immediately.
+ */
+export const tapReadonlyStream = (
+    stream,
+    {
+        maxBytes = MAX_REWRITE_RAW_BYTES,
+        maxTotalBytes = MAX_READONLY_REQ_TOTAL_BYTES,
+        maxWaitMs = MAX_REWRITE_WAIT_MS,
+        onEnd: onStreamEnd,
+        onAbort,
+        onError: onStreamError
+    } = {}
+) => {
+    const chunks = [];
+    let size = 0;
+    let reserved = 0;
+    let settled = false;
+    let heldRaw = null;
+    let timer = null;
+    let resolveDone;
+    const done = new Promise((resolve) => {
+        resolveDone = resolve;
+    });
+
+    const releaseReserved = () => {
+        if (reserved > 0) {
+            readonlyReqBytesInFlight -= reserved;
+            reserved = 0;
+        }
+    };
+
+    const detach = () => {
+        stream.removeListener('data', onData);
+        stream.removeListener('end', onEnd);
+        stream.removeListener('error', onError);
+        stream.removeListener('close', onClose);
+        if (timer) {
+            clearTimeout(timer);
+            timer = null;
+        }
+    };
+
+    const abort = (reason, extraChunk = null) => {
+        if (settled) return;
+        settled = true;
+        // Never call `stream.pause()` here: unlike `collectStream`, `stream` (`clientReq`) is
+        // concurrently piped upstream via `pipeline(clientReq, proxyReq)`, so pausing on overflow
+        // would stall the live request.
+        detach();
+        onAbort?.({ chunks, size, extraChunk, reason });
+        chunks.length = 0;
+        heldRaw = null;
+        releaseReserved();
+        resolveDone({ overflow: reason });
+    };
+
+    const onData = (chunk) => {
+        if (settled) return;
+        const nextSize = size + chunk.length;
+        if (nextSize > maxBytes) {
+            abort('size', chunk);
+            return;
+        }
+        if (readonlyReqBytesInFlight + chunk.length > maxTotalBytes) {
+            abort('budget', chunk);
+            return;
+        }
+        chunks.push(chunk);
+        size = nextSize;
+        reserved += chunk.length;
+        readonlyReqBytesInFlight += chunk.length;
+    };
+
+    const onEnd = () => {
+        if (settled) return;
+        settled = true;
+        detach();
+        heldRaw = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+        chunks.length = 0;
+        onStreamEnd?.(heldRaw);
+        // Intentionally do NOT decrement `reserved` here: bytes stay accounted in
+        // `readonlyReqBytesInFlight` across slow upstream TTFB until `release()` runs.
+        // Also omit `heldRaw` from the resolved Promise payload so nulling `heldRaw` in
+        // `release()` makes the Buffer immediately eligible for GC.
+        resolveDone({ overflow: null });
+    };
+
+    const onError = (err) => {
+        if (settled) return;
+        settled = true;
+        detach();
+        onStreamError?.(err);
+        chunks.length = 0;
+        heldRaw = null;
+        releaseReserved();
+        resolveDone({ overflow: 'error', error: err });
+    };
+
+    const onClose = () => abort('aborted', null);
+
+    if (stream.readableEnded) {
+        settled = true;
+        heldRaw = Buffer.alloc(0);
+        onStreamEnd?.(heldRaw);
+        resolveDone({ overflow: null });
+    } else {
+        stream.on('data', onData);
+        stream.once('end', onEnd);
+        stream.once('error', onError);
+        stream.once('close', onClose);
+        timer = setTimeout(() => abort('timeout', null), maxWaitMs);
+        timer.unref?.();
+    }
+
+    const release = () => {
+        if (!settled) {
+            abort('released', null);
+        }
+        heldRaw = null;
+        chunks.length = 0;
+        releaseReserved();
+    };
+
+    const waitResult = ({ cancelIfUnread = false } = {}) => {
+        // Early-rejection guard (e.g. `Expect: 100-continue` answered with 401/413 instead of 100):
+        // the client withheld the request body waiting for 100 Continue, so stop waiting immediately
+        // instead of hanging up to `maxWaitMs` before forwarding the final response.
+        if (cancelIfUnread && !settled && size === 0) {
+            release();
+            return Promise.resolve({ raw: null, overflow: 'unread' });
+        }
+        return done.then((result) => ({ raw: heldRaw, overflow: result.overflow }));
+    };
+
+    const getSnapshot = () => ({ chunks, size });
+
+    return { waitResult, release, getSnapshot };
+};

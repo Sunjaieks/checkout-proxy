@@ -1,5 +1,6 @@
-import { toColorString, escapeHtml } from '../../../util/sharedUtil';
+import { toColorString, escapeHtml, extractHackFunctionNameFromSource } from '../../../util/sharedUtil';
 import { MCP_DEFAULT_PORT, AI_GUI_DEFAULT_PORT, AI_GUI_DEFAULT_COMMAND, AI_DESKTOP_HELP_HTML } from '../../../constant/constant';
+import { createHackFunctionCompleter } from './hack-function-completer.js';
 
 class ConfigForm {
     static MERGE_BEHAVIOR = `                
@@ -15,6 +16,30 @@ class ConfigForm {
                     </li>
                 </ul>`;
     static HELP_CONTENT = {
+        hackFunctions: {
+            title: 'Reusable Hack Functions',
+            body: `
+                <p>🧪 Define reusable JavaScript functions called from fixed rules' <code>hackRequest</code> / <code>hackResponse</code> arrays as <code>functionName(initArgs)</code>.</p>
+                <p><b>Syntax</b> ✍️</p>
+                <ul>
+                    <li>Each item <b>must</b> define <b>one</b> nested arrow function expression whose return value is also an arrow function — even when taking no initialization arguments:
+                        <pre class="config-form-help-pre"><code>/** Optional JSDoc description */
+const myHack = () => (requestOptions) => {
+  return requestOptions;
+};</code></pre>
+                    </li>
+                    <li>Top-level <code>function</code> keyword definitions and single-level arrow functions (e.g. <code>const f = (req) => req</code>) are rejected on tab switch or save.</li>
+                    <li>Function names cannot start with <code>__</code> and must be unique.</li>
+                </ul>
+                <p><b>Controls</b> ⚙️</p>
+                <ul>
+                    <li><code>useBody</code> 📦 Enable <b>only</b> when the function reads or modifies <code>requestOptions.body</code> / <code>originalResponse.body</code>. When enabled, the proxy buffers and decodes text bodies before running the hack chain; leave unchecked for header/cookie/routing hacks so bodies stream untouched.</li>
+                    <li><b>Maximize</b> ⤢ Double-click or click the maximize button the function title area to expand or collapse editor.</li>
+                    <li><b>Autocomplete</b> ✨ Type <code>requestOptions.</code> / <code>originalResponse.</code> (or your own inner parameter names such as <code>req.</code> / <code>res.</code>) for field suggestions and type tooltips; press <code>Ctrl+Space</code> to trigger manually.</li>
+                </ul>
+                <p>💡 A leading JSDoc comment is optional, but keeping it clear lets AI assistants (via MCP) understand your function's parameters and call it safely.</p>
+            `
+        },
         ai: {
             title: 'AI',
             body: `
@@ -1167,5 +1192,563 @@ export class ProfileForm extends ConfigForm {
         profile.proxy.httpFixedRule = this.collectRulesEditor(httpRE);
 
         return profile;
+    }
+}
+
+export class HackFunctionsForm extends ConfigForm {
+    static HEADER_CLICK_DELAY_MS = 200;
+
+    constructor(container, aceInstance) {
+        super(container);
+        this.ace = aceInstance;
+        this.items = [];
+        this.samples = { request: '', response: '' };
+        this.formEl = null;
+        this.listEl = null;
+        this.appendRowEl = null;
+        this.emptyEl = null;
+        this.countBadgeEl = null;
+        this.maximizedItem = null;
+        this.savedScrollTop = 0;
+        this.pendingToggle = null;
+        this.lastAutoToggle = null;
+        this.hackCompleter = createHackFunctionCompleter();
+        this.bindHackEvents();
+    }
+
+    /**
+     * Close any open Ace autocomplete popup (and its `#doc-tooltip`) across the hack function editors.
+     *
+     * Because Ace mounts the popup directly on `document.body` with `position: fixed` (shared across
+     * editors via `sharedPopups: true`), layout or lifecycle changes outside the Ace instance—such as
+     * scrolling `.hack-fn-form`, collapsing/maximizing/moving/deleting a card, opening the help modal,
+     * switching tabs, or pressing Escape while focus is on `#doc-tooltip`—would otherwise leave a
+     * floating popup stranded on screen.
+     *
+     * @returns {boolean} `true` if at least one active autocomplete popup was detached, `false` otherwise
+     *   (used by the window-level Escape handler to decide whether Escape was consumed).
+     */
+    dismissActiveAutocomplete() {
+        let dismissed = false;
+        for (const item of this.items) {
+            const completer = item.editor?.completer;
+            // `completer.activated` is Ace's internal flag indicating the popup session is currently open.
+            if (completer?.activated) {
+                completer.detach();
+                dismissed = true;
+            }
+        }
+        return dismissed;
+    }
+
+    isHeaderToggleArea(target) {
+        return Boolean(
+            target.closest('.hack-fn-toggle') || (target.closest('.hack-fn-header') && !target.closest('.hack-fn-controls'))
+        );
+    }
+
+    toggleMaximizeItem(item) {
+        this.setMaximizedItem(this.maximizedItem === item ? null : item);
+    }
+
+    clearPendingToggle(clearLastAuto = true) {
+        if (this.pendingToggle?.timer) {
+            clearTimeout(this.pendingToggle.timer);
+        }
+        this.pendingToggle = null;
+        if (clearLastAuto) {
+            this.lastAutoToggle = null;
+        }
+    }
+
+    bindHackEvents() {
+        this.container.addEventListener('click', (e) => {
+            const target = e.target;
+
+            const helpBtn = target.closest('.config-form-help-btn');
+            if (helpBtn) {
+                this.clearPendingToggle();
+                this.dismissActiveAutocomplete();
+                e.stopPropagation();
+                this.showHelp(helpBtn.dataset.help);
+                return;
+            }
+
+            const sampleBtn = target.closest('.hack-fn-sample-btn');
+            if (sampleBtn) {
+                this.clearPendingToggle();
+                this.appendSample(sampleBtn.dataset.sample);
+                return;
+            }
+
+            const card = target.closest('.hack-fn-card');
+            if (!card) return;
+            const index = this.items.findIndex((it) => it.cardEl === card);
+            if (index < 0) return;
+
+            if (target.closest('.hack-fn-maximize')) {
+                this.clearPendingToggle();
+                this.toggleMaximizeItem(this.items[index]);
+                return;
+            }
+            if (target.closest('.hack-fn-move-up')) {
+                this.clearPendingToggle();
+                this.moveItem(index, -1);
+                return;
+            }
+            if (target.closest('.hack-fn-move-down')) {
+                this.clearPendingToggle();
+                this.moveItem(index, 1);
+                return;
+            }
+            if (target.closest('.hack-fn-delete')) {
+                this.clearPendingToggle();
+                this.deleteItem(index);
+                return;
+            }
+            if (this.isHeaderToggleArea(target)) {
+                const item = this.items[index];
+                if (this.maximizedItem === item) return;
+                if (e.detail === 0) {
+                    this.clearPendingToggle();
+                    this.setItemExpanded(item, !item.expanded);
+                    return;
+                }
+                if (e.detail >= 2) {
+                    this.clearPendingToggle(false);
+                    return;
+                }
+                this.clearPendingToggle();
+                const prevExpanded = item.expanded;
+                const prevScrollTop = this.formEl ? this.formEl.scrollTop : 0;
+                this.pendingToggle = {
+                    item,
+                    timer: setTimeout(() => {
+                        this.pendingToggle = null;
+                        if (this.maximizedItem === item || !this.items.includes(item)) return;
+                        this.lastAutoToggle = {
+                            item,
+                            prevExpanded,
+                            prevScrollTop,
+                            at: Date.now()
+                        };
+                        this.setItemExpanded(item, !item.expanded);
+                    }, HackFunctionsForm.HEADER_CLICK_DELAY_MS)
+                };
+            }
+        });
+
+        this.container.addEventListener('dblclick', (e) => {
+            const target = e.target;
+            if (!this.isHeaderToggleArea(target)) return;
+            const card = target.closest('.hack-fn-card');
+            if (!card) return;
+            const item = this.items.find((it) => it.cardEl === card);
+            if (!item) return;
+
+            this.clearPendingToggle(false);
+            if (this.maximizedItem !== item && this.lastAutoToggle?.item === item && Date.now() - this.lastAutoToggle.at < 600) {
+                const { prevExpanded, prevScrollTop } = this.lastAutoToggle;
+                this.lastAutoToggle = null;
+                this.setItemExpanded(item, prevExpanded);
+                if (this.formEl) {
+                    this.formEl.scrollTop = prevScrollTop;
+                }
+            } else {
+                this.lastAutoToggle = null;
+            }
+
+            this.toggleMaximizeItem(item);
+        });
+
+        this.container.addEventListener('change', (e) => {
+            const checkbox = e.target.closest('.hack-fn-usebody-checkbox');
+            if (!checkbox) return;
+            this.clearPendingToggle();
+            const card = checkbox.closest('.hack-fn-card');
+            const item = this.items.find((it) => it.cardEl === card);
+            if (!item) return;
+            item.useBody = checkbox.checked;
+            checkbox.closest('.hack-fn-usebody')?.classList.toggle('checked', item.useBody);
+        });
+    }
+
+    populate(items, samples) {
+        this.destroyEditors();
+        this.samples = samples || { request: '', response: '' };
+
+        const plusSvg = `<svg class="hack-fn-plus-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M10 5V15M5 10H15" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+        </svg>`;
+
+        this.container.innerHTML = `<div class="config-form hack-fn-form">
+            <div class="config-form-section hack-fn-section">
+                <div class="config-form-section-header">
+                    <div class="hack-fn-section-title-group">
+                        <span class="config-form-section-title">Reusable Hack Functions</span>
+                        <span class="hack-fn-count-badge"></span>
+                    </div>
+                    <button type="button" class="config-form-help-btn" data-help="hackFunctions" title="Help">?</button>
+                </div>
+                <div class="config-form-section-body hack-fn-section-body">
+                    <div class="hack-fn-list">
+                        <div class="hack-fn-empty">No hack functions defined yet. Append one from a template below.</div>
+                        <div class="hack-fn-append-row">
+                            <button type="button" class="hack-fn-sample-btn" data-sample="request" title="Add a new function by __hackRequestSample">
+                                <span class="hack-fn-append-plus" aria-hidden="true">${plusSvg}</span>
+                                <span class="hack-fn-sample-text">
+                                    <span class="hack-fn-sample-title">Add by Hack Request Sample</span>
+                                    <span class="hack-fn-sample-sub">__hackRequestSample</span>
+                                </span>
+                            </button>
+                            <button type="button" class="hack-fn-sample-btn" data-sample="response" title="Add a new function by __hackResponseSample">
+                                <span class="hack-fn-append-plus" aria-hidden="true">${plusSvg}</span>
+                                <span class="hack-fn-sample-text">
+                                    <span class="hack-fn-sample-title">Add by Hack Response Sample</span>
+                                    <span class="hack-fn-sample-sub">__hackResponseSample</span>
+                                </span>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>`;
+
+        this.formEl = this.container.querySelector('.hack-fn-form');
+        this.listEl = this.container.querySelector('.hack-fn-list');
+        this.appendRowEl = this.container.querySelector('.hack-fn-append-row');
+        this.emptyEl = this.container.querySelector('.hack-fn-empty');
+        this.countBadgeEl = this.container.querySelector('.hack-fn-count-badge');
+        this.formEl?.addEventListener('scroll', () => this.dismissActiveAutocomplete(), { passive: true });
+
+        (items || []).forEach((raw) => {
+            const item = {
+                name: raw.name || '',
+                description: raw.description ?? '',
+                body: raw.body ?? '',
+                useBody: raw.useBody === true,
+                source: raw.source ?? '',
+                expanded: false,
+                cardEl: null,
+                editor: null,
+                resizeObserver: null
+            };
+            const cardEl = this.createItemCard(item);
+            this.items.push(item);
+            this.listEl.insertBefore(cardEl, this.appendRowEl);
+        });
+
+        this.refreshListMeta();
+    }
+
+    createItemCard(item) {
+        const cardEl = document.createElement('div');
+        cardEl.className = 'hack-fn-card';
+        cardEl.innerHTML = `
+            <div class="hack-fn-header">
+                <button type="button" class="hack-fn-toggle" aria-expanded="false">
+                    <span class="hack-fn-arrow" aria-hidden="true">▶</span>
+                    <span class="hack-fn-index"></span>
+                    <span class="hack-fn-name"></span>
+                </button>
+                <div class="hack-fn-controls">
+                    <label class="hack-fn-usebody${item.useBody ? ' checked' : ''}" title="Read and decode request/response body before running this function (options.useBody)">
+                        <input type="checkbox" class="hack-fn-usebody-checkbox"${item.useBody ? ' checked' : ''}>
+                        <span>useBody</span>
+                    </label>
+                    <div class="hack-fn-btn-group">
+                        <button type="button" class="hack-fn-icon-btn hack-fn-maximize" title="Maximize editor (or double-click header)" aria-label="Maximize editor" aria-pressed="false">
+                            <svg class="hack-fn-svg-icon hack-fn-svg-maximize" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <polyline points="15 3 21 3 21 9"></polyline>
+                                <polyline points="9 21 3 21 3 15"></polyline>
+                                <line x1="21" y1="3" x2="14" y2="10"></line>
+                                <line x1="3" y1="21" x2="10" y2="14"></line>
+                            </svg>
+                            <svg class="hack-fn-svg-icon hack-fn-svg-restore" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <polyline points="4 14 10 14 10 20"></polyline>
+                                <polyline points="20 10 14 10 14 4"></polyline>
+                                <line x1="14" y1="10" x2="21" y2="3"></line>
+                                <line x1="3" y1="21" x2="10" y2="14"></line>
+                            </svg>
+                        </button>
+                        <button type="button" class="hack-fn-icon-btn hack-fn-move-up" title="Move up" aria-label="Move up">
+                            <span class="hack-fn-icon hack-fn-icon-up"></span>
+                        </button>
+                        <button type="button" class="hack-fn-icon-btn hack-fn-move-down" title="Move down" aria-label="Move down">
+                            <span class="hack-fn-icon hack-fn-icon-down"></span>
+                        </button>
+                        <button type="button" class="hack-fn-icon-btn hack-fn-delete" title="Delete function" aria-label="Delete function">
+                            <span class="hack-fn-icon hack-fn-icon-delete"></span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+            <div class="hack-fn-body">
+                <div class="hack-fn-editor-wrap">
+                    <div class="hack-fn-ace-host"></div>
+                </div>
+            </div>
+        `;
+        item.cardEl = cardEl;
+        this.renderItemName(item);
+        return cardEl;
+    }
+
+    renderItemName(item) {
+        const nameEl = item.cardEl?.querySelector('.hack-fn-name');
+        if (!nameEl) return;
+        const hasName = Boolean(item.name);
+        const isSampleOrInvalid = !hasName || item.name.startsWith('__');
+        nameEl.textContent = hasName ? item.name : '(unnamed)';
+        nameEl.classList.toggle('is-warning', isSampleOrInvalid);
+        nameEl.title = isSampleOrInvalid
+            ? 'Define a valid function name (const myHack = ...) not starting with "__" before saving.'
+            : item.name;
+    }
+
+    syncItemNameFromEditor(item) {
+        if (!item?.editor) return;
+        item.name = extractHackFunctionNameFromSource(item.editor.getValue());
+        this.renderItemName(item);
+    }
+
+    ensureItemEditor(item) {
+        if (item.editor) return item.editor;
+        const wrapEl = item.cardEl.querySelector('.hack-fn-editor-wrap');
+        const hostEl = item.cardEl.querySelector('.hack-fn-ace-host');
+        const editor = this.ace.edit(hostEl, {
+            wrap: true,
+            theme: 'ace/theme/xcode',
+            mode: 'ace/mode/javascript',
+            newLineMode: 'unix',
+            enableBasicAutocompletion: [this.hackCompleter],
+            enableLiveAutocompletion: [this.hackCompleter],
+            liveAutocompletionThreshold: 2,
+            liveAutocompletionDelay: 80,
+            enableSnippets: false
+        });
+        editor.setValue(item.source || '', -1);
+        editor.getSession().setUndoManager(new this.ace.UndoManager());
+        editor.on('blur', () => {
+            this.syncItemNameFromEditor(item);
+        });
+        if (typeof ResizeObserver === 'function') {
+            item.resizeObserver = new ResizeObserver(() => editor.resize());
+            item.resizeObserver.observe(wrapEl);
+        }
+        item.editor = editor;
+        return editor;
+    }
+
+    setItemExpanded(item, expanded) {
+        const nextExpanded = !!expanded;
+        if (!nextExpanded && item.editor?.completer?.activated) {
+            item.editor.completer.detach();
+        }
+        item.expanded = nextExpanded;
+        item.cardEl.classList.toggle('expanded', item.expanded);
+        item.cardEl.querySelector('.hack-fn-toggle')?.setAttribute('aria-expanded', String(item.expanded));
+        if (item.expanded) {
+            const editor = this.ensureItemEditor(item);
+            editor.resize(true);
+            requestAnimationFrame(() => editor.resize(true));
+        }
+    }
+
+    setMaximizedItem(nextItem) {
+        const prev = this.maximizedItem;
+        if (prev === nextItem) return;
+        this.dismissActiveAutocomplete();
+
+        if (prev) {
+            this.syncItemNameFromEditor(prev);
+            prev.cardEl?.classList.remove('is-maximized');
+            const prevBtn = prev.cardEl?.querySelector('.hack-fn-maximize');
+            if (prevBtn) {
+                prevBtn.title = 'Maximize editor (or double-click header)';
+                prevBtn.setAttribute('aria-label', 'Maximize editor');
+                prevBtn.setAttribute('aria-pressed', 'false');
+            }
+            const prevToggle = prev.cardEl?.querySelector('.hack-fn-toggle');
+            if (prevToggle) {
+                prevToggle.setAttribute('aria-expanded', String(prev.expanded));
+            }
+        }
+
+        if (nextItem) {
+            if (!prev && this.formEl) {
+                this.savedScrollTop = this.formEl.scrollTop;
+            }
+            this.maximizedItem = nextItem;
+            this.formEl?.classList.add('has-maximized');
+            nextItem.cardEl?.classList.add('is-maximized');
+            const btn = nextItem.cardEl?.querySelector('.hack-fn-maximize');
+            if (btn) {
+                btn.title = 'Restore editor size (or double-click header)';
+                btn.setAttribute('aria-label', 'Restore editor size');
+                btn.setAttribute('aria-pressed', 'true');
+            }
+            this.refreshListMeta();
+            const editor = this.ensureItemEditor(nextItem);
+            editor.resize(true);
+            requestAnimationFrame(() => {
+                editor.resize(true);
+                editor.focus();
+            });
+        } else {
+            this.maximizedItem = null;
+            this.formEl?.classList.remove('has-maximized');
+            this.refreshListMeta();
+            if (this.formEl) {
+                this.formEl.scrollTop = this.savedScrollTop;
+            }
+            if (prev?.expanded && prev.editor) {
+                prev.editor.resize(true);
+                requestAnimationFrame(() => prev.editor?.resize(true));
+            }
+        }
+    }
+
+    appendSample(sampleType) {
+        this.dismissActiveAutocomplete();
+        if (this.maximizedItem) {
+            this.setMaximizedItem(null);
+        }
+        const isRequest = sampleType === 'request';
+        const sampleName = isRequest ? '__hackRequestSample' : '__hackResponseSample';
+        const source = isRequest ? this.samples.request : this.samples.response;
+        const item = {
+            name: sampleName,
+            description: '',
+            body: '',
+            useBody: false,
+            source,
+            expanded: false,
+            cardEl: null,
+            editor: null,
+            resizeObserver: null
+        };
+        const cardEl = this.createItemCard(item);
+        this.items.push(item);
+        this.listEl.insertBefore(cardEl, this.appendRowEl);
+        this.setItemExpanded(item, true);
+        this.refreshListMeta();
+
+        cardEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+        const editor = item.editor;
+        if (editor) {
+            const lines = editor.getValue().split('\n');
+            const declRow = lines.findIndex((line) => line.includes(`const ${sampleName}`));
+            if (declRow >= 0) {
+                const startCol = lines[declRow].indexOf(sampleName);
+                editor.selection.setRange({
+                    start: { row: declRow, column: startCol },
+                    end: { row: declRow, column: startCol + sampleName.length }
+                });
+                editor.scrollToLine(declRow, true, false, () => {});
+            }
+            editor.focus();
+        }
+    }
+
+    moveItem(index, delta) {
+        if (this.maximizedItem) return;
+        this.dismissActiveAutocomplete();
+        const targetIndex = index + delta;
+        if (targetIndex < 0 || targetIndex >= this.items.length) return;
+
+        const moved = this.items[index];
+        const sibling = this.items[targetIndex];
+        this.items[index] = sibling;
+        this.items[targetIndex] = moved;
+
+        if (delta < 0) {
+            this.listEl.insertBefore(moved.cardEl, sibling.cardEl);
+        } else {
+            this.listEl.insertBefore(sibling.cardEl, moved.cardEl);
+        }
+
+        moved.editor?.resize();
+        sibling.editor?.resize();
+        this.refreshListMeta();
+    }
+
+    deleteItem(index) {
+        const target = this.items[index];
+        if (!target) return;
+        this.dismissActiveAutocomplete();
+        if (this.maximizedItem === target) {
+            this.setMaximizedItem(null);
+        }
+        const [removed] = this.items.splice(index, 1);
+        removed.resizeObserver?.disconnect();
+        removed.editor?.destroy();
+        removed.cardEl?.remove();
+        this.refreshListMeta();
+    }
+
+    refreshListMeta() {
+        const count = this.items.length;
+        if (this.countBadgeEl) {
+            this.countBadgeEl.textContent = `${count} ${count === 1 ? 'function' : 'functions'}`;
+        }
+        if (this.emptyEl) {
+            this.emptyEl.hidden = count > 0;
+        }
+        const isMaximized = Boolean(this.maximizedItem);
+        this.items.forEach((item, index) => {
+            const indexEl = item.cardEl.querySelector('.hack-fn-index');
+            if (indexEl) indexEl.textContent = String(index + 1);
+            const upBtn = item.cardEl.querySelector('.hack-fn-move-up');
+            const downBtn = item.cardEl.querySelector('.hack-fn-move-down');
+            if (upBtn) upBtn.disabled = isMaximized || index === 0;
+            if (downBtn) downBtn.disabled = isMaximized || index === count - 1;
+        });
+    }
+
+    collectPayload() {
+        return this.items.map((item) => {
+            if (item.editor) {
+                this.syncItemNameFromEditor(item);
+                return {
+                    source: item.editor.getValue(),
+                    useBody: item.useBody === true,
+                    displayName: item.name
+                };
+            }
+            return {
+                name: item.name,
+                description: item.description,
+                body: item.body,
+                useBody: item.useBody === true,
+                displayName: item.name
+            };
+        });
+    }
+
+    focusItem(index) {
+        const item = this.items[index];
+        if (!item) return;
+        if (this.maximizedItem && this.maximizedItem !== item) {
+            this.setMaximizedItem(null);
+        }
+        if (this.maximizedItem !== item) {
+            this.setItemExpanded(item, true);
+            item.cardEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+        item.editor?.focus();
+    }
+
+    destroyEditors() {
+        this.clearPendingToggle();
+        this.dismissActiveAutocomplete();
+        this.maximizedItem = null;
+        this.savedScrollTop = 0;
+        this.items.forEach((item) => {
+            item.resizeObserver?.disconnect();
+            item.editor?.destroy();
+        });
+        this.items = [];
     }
 }
