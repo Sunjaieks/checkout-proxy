@@ -13,7 +13,7 @@ It enables you to intercept, inspect, and modify HTTP/HTTPS traffic with ease, f
 - ⛓️ **Upstream Proxy Chaining**: Route traffic through a secondary/upstream proxy per profile (`proxy.proxyUrl`) or per rule (`customizedProxy`). HTTP, HTTPS, and SOCKS (`socks`/`socks4`/`socks4a`/`socks5`/`socks5h`) upstream proxies are supported.
 - 🛠️ **Custom Hack Functions**: Define JavaScript functions to modify requests and responses on the fly for advanced scenarios (e.g., cookie manipulation, dynamic routing, rewriting request/response bodies).
 - 📸 **Evidence Mode**: Inject a floating screenshot toolbar (visible-area and scrolling screenshots stamped with UTC time and the proxy used) into every page your running profile routes. See [Evidence Mode](#evidence-mode-).
-- 🌐 **Wildcard Domain Matching**: Support for `*` wildcards in domain names and ports for broad rule coverage.
+- 🌐 **Wildcard Domain Matching**: Support for `*` wildcards at the start and/or end of domain names for broad rule coverage.
 - ✍️ **Built-in Editor**: Integrated JSON and JavaScript editor with syntax highlighting and error checking.
 - 🧭 **System Proxy Control**: Easily toggle OS-level proxy settings for Safari, simulators, and mobile devices.
 - 🧾 **Request Console**: A live dashboard to monitor and filter proxied traffic.
@@ -56,17 +56,17 @@ This part is the reference for **both** readers. **The user** reads it to instal
         - if you didn't trust new CA certificate by OS prompt, you can redo [More]->[Create and Trust new CA]
         - or download it by [More]->[Download CA certificate], this way command will be copied and you can just run it by Mac's command line tool or Windows' powershell.
     - (OPTIONAL) in case you want to add CA certificate by yourself after download. Here is how to Import `checkout-proxy-rootCA.crt` into your OS and trust it:
-        - **macOS:** Open any command line tool.
-            - execute `security delete-certificate -c "www.checkoutproxy.com(self-signed)" ~/Library/Keychains/login.keychain-db 2> /dev/null` to remove old CA certificate
-            - execute `security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db ~/pathOfYourCert/checkout-proxy-rootCA.crt` (replace `~/pathOfYourCert/` with the actual path to the certificate) to add new one.
+        - **macOS:** Open any command line tool (replace `<YourHostName>` with your machine's hostname — or use `[More]->[Download CA Certificate]` to copy the exact command automatically).
+            - execute `security delete-certificate -c "checkoutproxy.com(<YourHostName>)" ~/Library/Keychains/login.keychain-db 2> /dev/null || true` to remove old CA certificate
+            - execute `security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db "~/pathOfYourCert/checkout-proxy-rootCA.crt"` (replace `~/pathOfYourCert/` with the actual path to the certificate) to add new one.
             - or you can import the certificate by OS UI:
                 - Open `Keychain Access` application. From MacOS15, Apple moved `Keychain Access` from `/System/Applications/Utilities/Keychain\ Access.app` to another place, you can open it by executing `open /System/Library/CoreServices/Applications/Keychain\ Access.app` in command line tool.
                 - Drag and drop `checkout-proxy-rootCA.crt` into the `login` keychain.
                 - Find the certificate in the list, double-click it.
                 - Expand the `Trust` section, set `When using this certificate` to `Always Trust`, and close the dialog.
-        - **Windows:** Open PowerShell(admin).
-            - execute `Get-ChildItem Cert: -Recurse | Where-Object {$_.Subject -match "www.checkoutproxy.com(self-signed)"} | Remove-Item 2>$null` to remove old CA certificate
-            - execute `certutil.exe -addstore -f "Root" "${downloadPath}` (replace `${downloadPath}` with the actual path to the certificate) to add new one.
+        - **Windows:** Open PowerShell(admin) (replace `<YourHostName>` with your computer name — or use `[More]->[Download CA Certificate]` to copy the exact command automatically).
+            - execute `Get-ChildItem Cert: -Recurse | Where-Object {$_.Subject -match [regex]::Escape("checkoutproxy.com(<YourHostName>)")} | Remove-Item 2>$null` to remove old CA certificate
+            - execute `certutil.exe -addstore -f "Root" "${downloadPath}"` (replace `${downloadPath}` with the actual path to the certificate) to add new one.
             - or you can import the certificate by OS UI:
                 - double click `checkout-proxy-rootCA.crt` you downloaded --> click `Install Certificate` --> click `Next` --> select `Place all certificates in the following store` --> click `Browse...` --> select `Trusted Root Certification Authorities` --> click `OK` --> click `Next` --> click `Finish`. You may need to restart your browser.
 
@@ -155,16 +155,16 @@ The configuration is a JSON object with a `profile` array:
         18881 // Port reserved for this APP, default is 18881, you should always use this port to access Checkout Proxy,
     ],
     // optional: AI integrations. Lives under globalSettings (see globalSettings.ai below).
-    // in case a profile having this field, APP will ask you to decide the value by showing a popup when you start this profile
-    "toBeDecided": ["proxyPort=5801,5802"],
-    // unlike "toBeDecided", any placeholder holding the key of this field will be replaced by its value automatically when you start this profile
-    "substitute": {
-        "globalStgToolPort": "5702"
-    },
     "profile": [
         {
             // give a name to the profile
             "name": "5702-default",
+            // optional: in case a profile has this field, APP will ask you to decide the value by showing a popup when you start this profile (max 2 items)
+            "toBeDecided": ["proxyPort=5801,5802"],
+            // optional: unlike "toBeDecided", any placeholder holding the key of this field will be replaced by its value automatically when you start this profile
+            "substitute": {
+                "globalStgToolPort": "5702"
+            },
             "proxy": {
                 "proxyUrl": "http://stg.proxy.com:5702", // specify the protocol, host, port for remote proxy. http, https, and SOCKS proxies are supported (SOCKS schemes: socks/socks4/socks4a/socks5/socks5h, e.g. "socks5h://user:pass@127.0.0.1:1080"; use socks5h/socks for proxy-side DNS, socks5/socks4 for client-side DNS).
                 "globalProfile": [
@@ -173,18 +173,21 @@ The configuration is a JSON object with a `profile` array:
                     "others"
                 ],
                 "hostUsingProxy": [
-                    // specify the substring of the domain that you want to use remote proxy, priority : httpsFixedRule = httpFixedRule > hostBypassProxy > hostUsingProxy
+                    // hostname patterns (no ":port"; matches ALL ports and HTTP/HTTPS/WS/WSS) that route through proxyUrl.
+                    // Priority: httpsFixedRule = httpFixedRule > hostBypassProxy > hostUsingProxy.
+                    // Note: local hosts (localhost, 127.0.0.1, ::1) are NOT auto-excluded; matched hosts are still intercepted/recorded even when proxyUrl is empty.
                     "*.aa.bb.com",
                     "*.cc.dd.com",
                     "*.resource.com"
                 ],
                 "hostBypassProxy": [
-                    // specify the substring of the domain which you don't want to use remote proxy, this has higher priority than `hostUsingProxy`
+                    // hostname patterns (no ":port"; matches ALL ports) excluded from `hostUsingProxy` (higher priority than `hostUsingProxy`).
+                    // Add localhost / 127.0.0.1 / ::1 here if `hostUsingProxy` uses broad wildcards like "*" and you want local traffic to stay direct.
                     "*.ee.ff.com"
                 ],
                 // this section is used for proxying HTTPS request to https/http target. All the rules in this section will not use remote proxy specified by proxy.proxyUrl, if you want to use secondary proxy server, you need to specify `customizedProxy` field for each rule
                 "httpsFixedRule": {
-                    // specify the domain and port(can not omit) that you want to use fixed rule
+                    // specify the domain and optional :port (omitting port defaults to 443; port must be 1-65535 or a {{placeholder}}, wildcards are not allowed in ports)
                     "map.specified.domain.com.for.https:443": {
                         // specify the target protocol, domain and port. Both http and https targets are supported.
                         "target": "https://mapped.specified.domain.com:443",
@@ -206,7 +209,7 @@ The configuration is a JSON object with a `profile` array:
                 },
                 // this section is used for proxying HTTP request to https/http target. All the rules in this section will not use remote proxy specified by proxy.proxyUrl, if you want to use secondary proxy server, you need to specify `customizedProxy` field for each rule
                 "httpFixedRule": {
-                    // specify the domain and port(can not omit) that you want to use fixed rule
+                    // specify the domain and optional :port (omitting port defaults to 80; port must be 1-65535 or a {{placeholder}}, wildcards are not allowed in ports)
                     "map.specified.domain.com.for.http:8000": {
                         // same as the field in httpsFixedRule
                         "target": "http://mapped.specified.domain.com.for.http:8000",
@@ -316,7 +319,17 @@ Both individual profile and config.globalSettings can have `substitute` field.
 
 ## Wildcard Matching ✨
 
-You can use wildcard `*` at the beginning or the end of the key in `http(s)FixedRule` or the item of `hostUsingProxy` and `hostBypassProxy`.
+You can use wildcard `*` at the beginning and/or the end of the **domain** part in `http(s)FixedRule` keys (e.g. `*.example.com`, `api.*`, `api.*:8080`, `api.*:{{port}}`, `*internal*`) or in items of `hostUsingProxy` and `hostBypassProxy`. Wildcards in the middle of a domain (e.g. `a.*.com`) are rejected.
+
+**Port scope & matching behaviour:**
+
+- **`http(s)FixedRule` (single port per rule):** **wildcards are not allowed in the port** (e.g. `example.com:*` or `api.*:*` is rejected). Each rule matches only one port — the port must be one of:
+    - **omitted** (defaults to `80` for `httpFixedRule` or `443` for `httpsFixedRule`),
+    - a **concrete port number** (`1`–`65535`), or
+    - a **`{{placeholder}}`** (which must resolve to a valid port `1`–`65535` when the profile starts).
+- **`hostUsingProxy` and `hostBypassProxy` (hostname only, all ports):** entries match the **hostname across all ports** (covering HTTP, HTTPS, `ws://`, and `wss://`). Do **not** include `:port` (e.g. writing `example.com:8080` is compared against the bare hostname and will never match). Bracketed IPv6 literals such as `[::1]` are normalized to `::1`.
+- **Local hosts (`localhost`, `127.0.0.1`, `::1`) are NOT automatically bypassed:** Checkout-Proxy applies the same routing priority to local hosts as to any other host. If a local host matches `hostUsingProxy` (for example via `"*"`) and is not in `hostBypassProxy`, or matches a fixed rule with `customizedProxy`, Checkout-Proxy forwards it to that upstream proxy. Add `localhost`, `127.0.0.1`, and `::1` to `hostBypassProxy` if you want them excluded when using broad wildcards. _(Note: browsers or OS proxy settings may independently bypass loopback addresses before traffic reaches Checkout-Proxy.)_
+- **Empty `proxyUrl` with `hostUsingProxy`:** any host matched by `hostUsingProxy` (and not excluded by `hostBypassProxy`) is still intercepted by Checkout-Proxy (HTTPS TLS MITM / HTTP/1.1, Console recording, and Evidence Mode) even when `proxyUrl` is empty (`""`, in which case upstream connects direct). Avoid putting `"*"` in `hostUsingProxy` unless you intentionally want full-traffic interception — to inspect or record specific hosts without an upstream proxy, prefer targeted empty rules `{}` in `http(s)FixedRule`.
 
 ## WebSocket 🔌
 
@@ -349,11 +362,12 @@ WebSocket connections (`wss://` and `ws://`, as well as any other HTTP `Upgrade`
     - then for the same formatted key in individual profile and global profile, the value of http(s)FixedRule will be merged, please refer to the example below:
 
 2.  **how are the global profiles merged into active profile:**
-    - If a rule key(domain:port) exists only in the global profile:
-        - it is copied into the active profile.
-    - If a rule key(domain:port) exists in both:
-        - `hackRequest` and `hackResponse` are **merged** (global's one runs first).
-        - Other fields (`target`,`customizedProxy`,`bypassCors`,`keepHostHeader`) defined in the global rule are **ignored**.
+    - Placeholders inside `proxy.globalProfile` items (e.g. `"{{env}}Tool"`) are substituted first, and duplicate names are deduplicated while preserving declaration order.
+    - If a rule key(domain:port) exists only in global profile(s):
+        - it is copied into the active profile. If **multiple** global profiles (`["setA", "setB"]`) define the same `domain:port`, non-hack fields (`target`, `customizedProxy`, `bypassCors`, `keepHostHeader`) come from the **first** global profile in `globalProfile` that defines it, while their `hackRequest` and `hackResponse` arrays are concatenated in `globalProfile` order (`[...setA, ...setB]`).
+    - If a rule key(domain:port) exists in both global profile(s) and the individual profile:
+        - `hackRequest` and `hackResponse` are **merged** in order from the global profiles to the individual profile (`[...setA, ...setB, ...profile]`).
+        - Other fields (`target`,`customizedProxy`,`bypassCors`,`keepHostHeader`) defined in the global rule(s) are **ignored**.
 
 3.  **Example of Merging global profile into a individual profile:**
 
@@ -459,7 +473,6 @@ WebSocket connections (`wss://` and `ws://`, as well as any other HTTP `Upgrade`
     "name": "example-profile",
     "proxy": {
         "proxyUrl": "http://example-proxy.com:81",
-        "proxyPort": 8000,
         "hostUsingProxy": [
             // Fifth priority
             "*.example.com"
@@ -492,7 +505,7 @@ WebSocket connections (`wss://` and `ws://`, as well as any other HTTP `Upgrade`
 1. **Basic**
     - Although it's possible, please AVOID editing hack functions directly in the configuration JSON. Instead, go to the `hack functions` tab via `Edit Config` -> `hack functions`, where each hack function is shown as a collapsible item in a list (collapsed by default) with its own code editor (with contextual autocomplete and type tooltips for `requestOptions` / `originalResponse` fields — including custom inner parameter names such as `req.` / `res.` — plus `Ctrl+Space`), `useBody` checkbox, maximize/restore button (or double-clicking the function header area, to expand the editor to fill the entire tab and restore its previous expanded/collapsed state), move up/down buttons, and delete button.
     - Use the two template buttons at the bottom of the list (`Add by Hack Request Sample` / `Add by Hack Response Sample`) to append a new function from `__hackRequestSample` or `__hackResponseSample`, then rename it to your function name (the list header updates when focus leaves the editor).
-    - Every hack function **must** be defined as an **arrow function expression that returns an arrow function** — even when it takes no initialization parameters (e.g. `const myHack = () => (requestOptions) => ...` or `const myHack = (...args) => (requestOptions) => ...`). Top-level `function` keyword definitions and single-level arrow functions (such as `const myHack = (requestOptions) => requestOptions`) are rejected when switching tabs or saving. A leading comment above `const` is optional but recommended.
+    - Every hack function **must** be defined as a **synchronous arrow function expression that returns a synchronous arrow function** — even when it takes no initialization parameters (e.g. `const myHack = () => (requestOptions) => ...` or `const myHack = (...args) => (requestOptions) => ...`). Top-level `function` keyword definitions, single-level arrow functions (such as `const myHack = (requestOptions) => requestOptions`), and `async` arrow functions (outer or inner, such as `() => async (requestOptions) => requestOptions`) are rejected when switching tabs or saving. A leading comment above `const` is optional but recommended.
     - After writing the code, your changes are synced to `configuration.reusableHackFunctions.functions` automatically when switching tabs or clicking `Save and Close`.
     - Click `Save and Close` to apply the changes.
 
@@ -562,7 +575,7 @@ WebSocket connections (`wss://` and `ws://`, as well as any other HTTP `Upgrade`
     - Functions of the same list with `options.useBody: false` do **not** receive `body` (the field is absent / `undefined` on both `requestOptions` and `originalResponse`), and if they assign to `body` anyway the value is ignored and discarded. Functions run in array order, and each `useBody` function sees the body as the previous `useBody` function left it.
     - `body` is only offered when the **original** body is one the Console can display: no `Content-Type` or a text-like one (`text/*`, JSON, XML, JavaScript, form-urlencoded, GraphQL, SVG…) with no charset or `utf-8` / `euc-jp` / `iso-8859-1`, compressed with nothing, `gzip`, `deflate`, `br` or `zstd`, decoding losslessly (the bytes really are in the declared charset), at most 8MB raw (32MB decoded) and fully arrived within 30 seconds. Otherwise `body` is `undefined` (check it before using it) and the original bytes are forwarded with their original `Content-Encoding` and charset. Responses to `HEAD` requests and `204` / `206` / `304` responses have no response body either (`originalResponse.body` stays `undefined` in `hackResponse`, though `requestOptions.body` is still offered when decodable).
     - A body change is also ignored — and the original bytes are forwarded — when the chain records an error (a function throws or sets `body` to anything other than a string / `null` / `undefined`; see **6. Exception and error behaviour in a hack chain** below for the exact rules), when the new text cannot be encoded in the final charset, or when a hack changes the status code to `204` / `206` / `304`.
-    - The result is re-encoded with the charset and `Content-Encoding` of the **final** headers (the ones your hack functions may have changed), and `Content-Length` is recalculated (chunked bodies stay chunked). Changing only `Content-Encoding` or the charset in the headers also re-encodes the body — for any function, whether `useBody` is enabled or not — so the bytes always match what the headers say.
+    - The result is re-encoded with the charset and `Content-Encoding` of the **final** headers (the ones your hack functions may have changed), and `Content-Length` is recalculated (chunked bodies stay chunked). Changing only `Content-Encoding` or the charset in the headers also re-encodes the body — for any function, whether `useBody` is enabled or not — so the bytes always match what the headers say; if the original body cannot be decoded (e.g. binary `image/png` or unsupported original charset/compression) or the target encoding/charset is unsupported, that header-only `Content-Encoding` / charset change is ignored and rolled back to the original headers so the forwarded raw bytes still match what the headers announce (no `Body modification ignored` notice is shown in the Console for statically unsupported header-only changes; that notice appears only when a body rewrite or runtime transcoding fails).
     - When the body really changes, `ETag`, `Last-Modified` and content digests of the original are removed, so the browser does not revalidate the modified copy into its cache.
     - The Console shows the final (modified) body. When a body change is ignored, it shows a `Body modification ignored: <reason>` notice followed by the original body that was forwarded.
 
@@ -630,8 +643,10 @@ These conventions keep profiles predictable, reusable, and easy to reason about.
     - Priority is `profileRoot.toBeDecided` > `profileRoot.substitute` > `globalSettings.substitute` (see [Placeholder](#placeholder-)).
 
 5.  **Choose the narrowest routing tool for the job.** 🎯
-    - Use `hostUsingProxy` / `hostBypassProxy` for broad, host-based routing through the profile's `proxyUrl`.
-    - Use `http(s)FixedRule` when you need to remap a specific `host:port`, change the `target`, or send it through a `customizedProxy`.
+    - Use `hostUsingProxy` / `hostBypassProxy` for broad, host-based routing through the profile's `proxyUrl` (matches **all ports**; hostname only, no `:port`).
+    - Local hosts (`localhost`, `127.0.0.1`, `::1`) are **not** automatically excluded by Checkout-Proxy — if you put `"*"` in `hostUsingProxy`, add local hosts to `hostBypassProxy` unless you specifically want them forwarded to `proxyUrl`.
+    - Avoid putting `"*"` in `hostUsingProxy` just to record traffic (especially with an empty `proxyUrl`): `hostUsingProxy` still triggers HTTPS MITM (HTTP/1.1 downgrade) on every matched host. To record or inspect specific hosts without an upstream proxy, add targeted empty rules `{}` in `http(s)FixedRule` instead.
+    - Use `http(s)FixedRule` when you need to remap a specific `host:port` (single port per rule), change the `target`, or send it through a `customizedProxy`.
     - `Http(s)FixedRule` entries are self-sufficient — a matching rule intercepts the request on its own; the host does not also need to be listed in `hostUsingProxy`.
     - Keep [rule priority](#global-settings-) in mind and avoid overlapping wildcard rules that make it ambiguous which rule wins.
 
@@ -738,7 +753,7 @@ You can customize `globalSettings.ai.guiCommand` / `globalSettings.ai.guiPort` v
 
 ### How it works 🔧
 
-- Pressing **AI Desktop**: if `guiCommand` is empty, Checkout-Proxy fills in the built-in default command/port, saves the configuration, then launches `guiCommand` in Checkout-Proxy's main process and opens a full-screen window at `http://localhost:<guiPort>`.
+- Pressing **AI Desktop**: if `guiCommand` or `guiPort` is empty, Checkout-Proxy fills in the built-in default only for the missing field(s) (preserving any custom value already set for the other), saves the configuration, then launches `guiCommand` in Checkout-Proxy's main process and opens a full-screen window at `http://localhost:<guiPort>`.
 - If the command cannot be launched (e.g. it is not installed), a popup reminds you how to install Node.js and `@cloudcli-ai/cloudcli` (see Setup above).
 - The launched process stays running for the whole app session. When you save the configuration, Checkout-Proxy restarts it **only if `guiCommand` or `guiPort` changed**; otherwise it is left running untouched.
 
@@ -921,13 +936,13 @@ Prefer an existing documented function over inventing new inline code.
 
 The only argument is `changes`: a list of 1 to 20 items, each changing **one named function**. A name may appear only once per call. There is no argument that carries `reusableHackFunctions` as a whole, and any other argument is rejected — functions you do not name are never touched.
 
-| Field of a change | Used by       | Meaning                                                                                                                                                                                                                                                                                                                                                                                                 |
-| ----------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `action`          | always        | `"add"`, `"edit"` or `"remove"`.                                                                                                                                                                                                                                                                                                                                                                        |
-| `name`            | always        | The function name — a valid JavaScript identifier not starting with `__`. For `add` it must be new; for `edit` / `remove` it must exist. Renaming means `remove` + `add`, and every rule calling the old name must be updated.                                                                                                                                                                          |
-| `usage`           | `add`, `edit` | The JSDoc contract (stored in `description`): parameters, whether it belongs in `hackRequest` or `hackResponse`, what it changes, and a call example. Plain text is wrapped into `/** */`. Required for `add`.                                                                                                                                                                                          |
-| `definition`      | `add`, `edit` | A nested arrow function expression whose return value is ALSO an arrow function even when taking no initialization parameters (stored in `body`), e.g. `() => (requestOptions) => requestOptions` or `(a) => (requestOptions) => requestOptions` (top-level `function` keyword definitions and single-level arrow functions are rejected) — only the expression, no `const name =`. Required for `add`. |
-| `useBody`         | `add`, `edit` | Optional boolean (stored in `options.useBody`, defaults to `false` on `add`, kept when omitted on `edit`). Set to `true` ONLY when the function reads or modifies `requestOptions.body` / `originalResponse.body` (see [How to modify the body](#hack-function-)). Not allowed for `remove`.                                                                                                            |
+| Field of a change | Used by       | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ----------------- | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `action`          | always        | `"add"`, `"edit"` or `"remove"`.                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `name`            | always        | The function name — a valid JavaScript identifier not starting with `__`. For `add` it must be new; for `edit` / `remove` it must exist. Renaming means `remove` + `add`, and every rule calling the old name must be updated.                                                                                                                                                                                                                                          |
+| `usage`           | `add`, `edit` | The JSDoc contract (stored in `description`): parameters, whether it belongs in `hackRequest` or `hackResponse`, what it changes, and a call example. Plain text is wrapped into `/** */`. Required for `add`.                                                                                                                                                                                                                                                          |
+| `definition`      | `add`, `edit` | A synchronous nested arrow function expression whose return value is ALSO a synchronous arrow function even when taking no initialization parameters (stored in `body`), e.g. `() => (requestOptions) => requestOptions` or `(a) => (requestOptions) => requestOptions` (top-level `function` keyword definitions, single-level arrow functions, and outer or inner `async` arrow functions are rejected) — only the expression, no `const name =`. Required for `add`. |
+| `useBody`         | `add`, `edit` | Optional boolean (stored in `options.useBody`, defaults to `false` on `add`, kept when omitted on `edit`). Set to `true` ONLY when the function reads or modifies `requestOptions.body` / `originalResponse.body` (see [How to modify the body](#hack-function-)). Not allowed for `remove`.                                                                                                                                                                            |
 
 ```json
 {

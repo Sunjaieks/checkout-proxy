@@ -41,10 +41,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getConsoleSettings: () => ipcRenderer.invoke('get-console-settings'),
     saveConsoleSettings: (settings) => ipcRenderer.invoke('save-console-settings', settings),
 
-    // Console request log listener
+    // Console request log listener (history uses pull-based `getConsoleAllLogs` to avoid `did-finish-load` race)
     onConsoleRequestLog: (callback) => ipcRenderer.on('console-request-log', (_event, logEntry) => callback(logEntry)),
     onConsoleRequestAllLogs: (callback) =>
         ipcRenderer.on('console-request-all-logs', (_event, logEntries) => callback(logEntries)),
+    getConsoleAllLogs: () => ipcRenderer.invoke('get-console-all-logs'),
     clearConsoleLogs: () => ipcRenderer.send('clear-console-logs'),
     getEntryBody: (entryId) => ipcRenderer.invoke('get-entry-body', entryId),
 

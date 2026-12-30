@@ -103,8 +103,10 @@ describe('buildHackFunctionEntry', () => {
     test.each([
         ['single-level arrow', '(requestOptions) => requestOptions'],
         ['single-level block arrow', '(requestOptions) => { return requestOptions; }'],
-        ['outer arrow returning function keyword', '() => function (req) { return req; }']
-    ])('rejects %s that does not return an arrow function', async (_label, definition) => {
+        ['outer arrow returning function keyword', '() => function (req) { return req; }'],
+        ['outer async arrow', 'async () => (req) => req'],
+        ['inner async arrow', '() => async (req) => req']
+    ])('rejects %s that does not return a synchronous arrow function', async (_label, definition) => {
         await expect(buildHackFunctionEntry({ name: 'f', usage: '/** u */', definition })).rejects.toThrow(
             /must be an arrow function that returns an arrow function/
         );

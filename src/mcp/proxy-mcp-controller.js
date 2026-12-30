@@ -451,7 +451,21 @@ const buildToolDefinitions = () => [
             'missing port is fine and defaults (80 for http, 443 for https, 1080 for socks). If the user names a ' +
             'domain without saying http, https, or (for an upstream proxy only) a SOCKS variant, STOP and ASK THEM ' +
             'before calling this tool — do not guess. The scheme also decides which fixed-rule bucket a domain ' +
-            'belongs in: "httpFixedRule" for http, "httpsFixedRule" for https. PREREQUISITE CALLS. Two are MANDATORY ' +
+            'belongs in: "httpFixedRule" for http, "httpsFixedRule" for https. FIXED-RULE KEYS. In "httpFixedRule" / ' +
+            '"httpsFixedRule" (both in a profile and in globalSettings.profileSet), wildcard "*" is allowed ONLY at ' +
+            'the start and/or end of the domain part (e.g. "*.example.com", "api.*:8080", "api.*:{{port}}", ' +
+            '"*internal*"), never in the middle of a domain ("a.*.com") and NEVER in the port ("example.com:*" is ' +
+            'rejected). Each rule matches a SINGLE port: it must be omitted (defaults to 80/443), a concrete integer ' +
+            '1-65535, or a "{{placeholder}}" (which must resolve to 1-65535 on start). HOST PROXY LISTS. ' +
+            '"hostUsingProxy" and "hostBypassProxy" take hostnames only (NO ":port" — an entry like ' +
+            '"example.com:8080" never matches) and match ALL ports across HTTP/HTTPS/WS/WSS. Local hosts ' +
+            '("localhost", "127.0.0.1", "::1") are NOT automatically excluded, and "hostUsingProxy" matches are still ' +
+            'TLS-MITM intercepted even when "proxyUrl" is empty — so avoid putting "*" in "hostUsingProxy" unless ' +
+            'explicitly requested (prefer targeted empty "{}" fixed rules for direct-connect inspection, and list ' +
+            'local hosts in "hostBypassProxy" when using "*"). Multiple "globalProfile" entries (which also ' +
+            'support "{{placeholder}}") merge in order ([...firstGlobal, ...secondGlobal, ...profile] for hacks; the ' +
+            'first global profile wins non-hack fields when the profile itself does not define that key). ' +
+            'PREREQUISITE CALLS. Two are MANDATORY ' +
             'before every call to this tool: (1) "get_usage_guide" — it defines what every profile field means and ' +
             'the design conventions your profile must follow, so never write a profile from memory; (2) ' +
             '"get_configuration" — the profiles as actually stored, so you edit the real thing instead of an assumed ' +
@@ -504,7 +518,9 @@ const buildToolDefinitions = () => [
                         '"toBeDecided"?, "substitute"?, "proxy": { ... }}. Must NOT contain globalSettings, ' +
                         'reusableHackFunctions, appPort, configVersion or profile. Every URL inside "proxy" ' +
                         '("proxyUrl", a fixed rule\'s "target"/"customizedProxy") MUST include an explicit scheme ' +
-                        '(http/https, or SOCKS for an upstream proxy). Ask the user if they have not clarified.',
+                        '(http/https, or SOCKS for an upstream proxy). Ask the user if they have not clarified. ' +
+                        'Fixed-rule keys allow "*" only at the start/end of the domain (never in ports); the port ' +
+                        'must be omitted, 1-65535, or a {{placeholder}}.',
                     type: 'object'
                 },
                 globalSettingsJson: {
@@ -515,7 +531,9 @@ const buildToolDefinitions = () => [
                         '"profileSet" — "ai" is rejected. Each section given replaces the stored one in full (send ' +
                         'the existing content plus your change, or you will delete the rest); sections omitted are ' +
                         'left untouched. Every URL inside a "profileSet" entry\'s fixed rules MUST include an ' +
-                        'explicit scheme, same as in a profile\'s "proxy". Ask the user if they have not clarified.',
+                        'explicit scheme, same as in a profile\'s "proxy". Ask the user if they have not clarified. ' +
+                        'Fixed-rule keys allow "*" only at the start/end of the domain (never in ports); the port ' +
+                        'must be omitted, 1-65535, or a {{placeholder}}.',
                     type: 'object'
                 },
                 index: {
@@ -588,8 +606,9 @@ const buildToolDefinitions = () => [
             '— if any change is invalid, nothing is saved. Each function is stored as ' +
             '{name, description, body, options: {useBody}}: "usage" is stored as "description", its JSDoc contract ' +
             '(parameters, what it modifies, and a ready-to-paste call example — the only thing that lets a rule call ' +
-            'it correctly), "definition" is stored as "body", a NESTED arrow function expression whose return value ' +
-            'MUST itself be an arrow function even when taking no initialization parameters, e.g. ' +
+            'it correctly), "definition" is stored as "body", a synchronous NESTED arrow function expression whose ' +
+            'return value MUST itself be a synchronous arrow function even when taking no initialization parameters ' +
+            '(outer or inner "async" arrow functions are rejected), e.g. ' +
             '"() => (requestOptions) => requestOptions" or "(newHeaders) => (requestOptions) => requestOptions" for ' +
             'hackRequest and "() => (requestOptions, response) => response" or ' +
             '"(from, to) => (requestOptions, response) => response" for hackResponse, and "useBody" is stored as ' +
@@ -646,11 +665,12 @@ const buildToolDefinitions = () => [
                             },
                             definition: {
                                 description:
-                                    'For "add" (required) and "edit" (optional): a nested arrow function expression ' +
-                                    'whose return value is ALSO an arrow function (even when taking no initialization ' +
-                                    'parameters), e.g. "() => (requestOptions) => requestOptions" or ' +
-                                    '"(a) => (requestOptions) => requestOptions" (top-level "function" keyword ' +
-                                    'definitions and single-level arrow functions are not allowed). Only the ' +
+                                    'For "add" (required) and "edit" (optional): a synchronous nested arrow function ' +
+                                    'expression whose return value is ALSO a synchronous arrow function (even when ' +
+                                    'taking no initialization parameters), e.g. "() => (requestOptions) => ' +
+                                    'requestOptions" or "(a) => (requestOptions) => requestOptions" (top-level ' +
+                                    '"function" keyword definitions, single-level arrow functions, and outer or ' +
+                                    'inner "async" arrow functions are not allowed). Only the ' +
                                     'expression — no "const name =". Not allowed for "remove".',
                                 type: 'string'
                             },
@@ -678,9 +698,10 @@ const buildToolDefinitions = () => [
 // authors functions against the proxy's real contract rather than a remembered one.
 const HACK_FUNCTION_AUTHORING = Object.freeze({
     shape:
-        'A hack function MUST be a NESTED arrow function expression whose return value is itself an arrow function ' +
-        '— even when it takes no initialization parameters, e.g. "() => (requestOptions) => requestOptions" ' +
-        '(top-level "function" keyword definitions and single-level arrow functions are rejected). The outer arrow ' +
+        'A hack function MUST be a synchronous NESTED arrow function expression whose return value is itself a ' +
+        'synchronous arrow function — even when it takes no initialization parameters, e.g. ' +
+        '"() => (requestOptions) => requestOptions" (top-level "function" keyword definitions, single-level arrow ' +
+        'functions, and outer or inner "async" arrow functions are rejected). The outer arrow ' +
         'function receives the initArgs written in the rule and runs once, when the profile starts; the inner arrow ' +
         'function it returns runs on every matching request (hackRequest) or response (hackResponse). Write new ' +
         'ones with "manage_hack_function".',
@@ -756,8 +777,10 @@ const HACK_FUNCTION_AUTHORING = Object.freeze({
             "The final body is re-encoded with the FINAL headers' charset and Content-Encoding, and Content-Length " +
             'is recalculated (chunked stays chunked); text the final charset cannot encode makes the change ' +
             'ignored. Changing only Content-Encoding or the charset in the headers also re-encodes the body (for any ' +
-            'function, useBody or not). When the bytes change, ETag / Last-Modified / content digests of the ' +
-            'original are removed.',
+            'function, useBody or not); if the original body is undecodable (e.g. binary image/*) or the target ' +
+            'encoding/charset is unsupported, that encoding/charset header change is ignored and rolled back to the ' +
+            'original headers so forwarded raw bytes still match the headers. When the bytes change, ETag / ' +
+            'Last-Modified / content digests of the original are removed.',
         neverModified:
             'Responses to HEAD requests and 204 / 206 / 304 responses have no body (response.body stays undefined in ' +
             'hackResponse, though requestOptions.body is still offered when decodable); a body change is also ignored ' +

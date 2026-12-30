@@ -3,7 +3,8 @@ import {
     MCP_DEFAULT_HOST,
     MCP_DEFAULT_PORT,
     STANDARD_LIGHTNESS,
-    STANDARD_SATURATION
+    STANDARD_SATURATION,
+    USE_NO_AGENT
 } from '../constant/constant';
 
 export const gethostUsingProxy = (profile) => profile?.proxy?.hostUsingProxy || [];
@@ -690,24 +691,145 @@ export const stripHopByHopHeaders = (headers, { preserve = [] } = {}) => {
     });
 };
 
-export const checkWildcardForFixedRule = (profileHavingFixedRule, profileName) => {
+const PORT_PLACEHOLDER_RE = /^\{\{[^{}*:\s]+\}\}$/;
+
+export const checkWildcardForFixedRule = (profileHavingFixedRule, profileName, { allowPortPlaceholder = true } = {}) => {
     [
         ...Object.entries(profileHavingFixedRule?.httpsFixedRule || {}),
         ...Object.entries(profileHavingFixedRule?.httpFixedRule || {})
-    ].forEach(([key, value]) => {
-        Array.prototype.forEach.call(key, (character, index) => {
-            if (
-                character === '*' &&
-                index !== 0 &&
-                index !== key.length - 1 &&
-                !(key[index + 1] === ':' && Number.isInteger(Number(key.substring(index + 2))))
-            ) {
+    ].forEach(([key]) => {
+        if (key.startsWith('[')) {
+            const closeIdx = key.indexOf(']');
+            // Bracketed IPv6 syntax check (portless `"[::1]"` IS valid because `closeIdx === key.length - 1`
+            // short-circuits the right branch, defaulting to port 80/443):
+            //  - `closeIdx <= 1` rejects missing `']'` (`"[::1"`) and empty brackets (`"[]"`, `"[]:8080"`).
+            //  - `closeIdx < key.length - 1 && key[closeIdx + 1] !== ':'` rejects trailing characters not
+            //    starting with `':'` (`"[::1]8080"`, `"[::1]abc"`), which `splitRuleHostPort` would silently drop.
+            if (closeIdx <= 1 || (closeIdx < key.length - 1 && key[closeIdx + 1] !== ':')) {
+                throw new Error(`Invalid IPv6 rule key "${key}" in profile "${profileName}".`);
+            }
+        }
+        // Use `splitRuleHostPort` so colons inside `[ipv6]` literals are never mistaken for `:port`.
+        const [hostRule, portRule] = splitRuleHostPort(key);
+        if (!hostRule) {
+            throw new Error(`Invalid rule key "${key}" in profile "${profileName}". Domain is required.`);
+        }
+        for (let i = 0; i < hostRule.length; i++) {
+            if (hostRule[i] === '*' && i !== 0 && i !== hostRule.length - 1) {
                 throw new Error(
                     `Invalid wildcard in profile "${profileName}". Wildcards must be placed at the start or end of the domain.`
                 );
             }
-        });
+        }
+        if (portRule !== undefined) {
+            // Wildcards are forbidden in ports: `"example.com:*"` previously slipped past validation and
+            // ended up in `compileFixedRuleBucket`'s `exact` Map keyed by literal `"*"`, never matching.
+            if (portRule.includes('*')) {
+                throw new Error(`Invalid wildcard in profile "${profileName}". Port in rule "${key}" cannot use wildcards.`);
+            }
+            // Accept only a concrete port (1-65535) or, before placeholder substitution at save time, a
+            // `{{placeholder}}` token (e.g. `"api.*:{{port}}"`, which previously failed `Number()` -> `NaN`).
+            const isConcretePort = /^\d+$/.test(portRule) && isPortValid(Number(portRule));
+            const isPlaceholderPort = allowPortPlaceholder && PORT_PLACEHOLDER_RE.test(portRule);
+            if (!isConcretePort && !isPlaceholderPort) {
+                throw new Error(
+                    `Invalid port "${portRule}" in rule "${key}" of profile "${profileName}". ` +
+                        (allowPortPlaceholder
+                            ? 'Port must be omitted, a valid port number (1-65535), or a {{placeholder}}.'
+                            : 'Port must be a valid port number (1-65535).')
+                );
+            }
+        }
     });
+};
+
+// Decode ONLY contiguous `%XX` percent-encoded byte runs as EUC-JP while leaving surrounding plaintext
+// characters untouched. Pushing `text.charCodeAt(i)` for raw non-ASCII characters (UTF-16 code units
+// > 0xFF, e.g. already-decoded Japanese/Chinese in mixed text) into a `Uint8Array` would truncate them
+// modulo 256 and corrupt them into mojibake.
+export const decodeUrlEucJpText = (text, decoder) =>
+    String(text ?? '').replace(/(?:%[0-9a-fA-F]{2})+/g, (encodedRun) => {
+        const bytes = new Uint8Array(encodedRun.length / 3);
+        for (let i = 0, j = 0; i < encodedRun.length; i += 3, j++) {
+            bytes[j] = parseInt(encodedRun.slice(i + 1, i + 3), 16);
+        }
+        return decoder(bytes);
+    });
+
+const IGNORED_REWRITE_MARKER = 'shown below:\n\n';
+// Strip the Console-only `[Checkout-Proxy]Body modification ignored: ... shown below:\n\n` diagnostic
+// banner (written by `storeForwardedBody` when a body rewrite was abandoned) so `--data-raw` contains
+// only the actual original request body that went out on the wire.
+const sanitizeCurlReqBody = (reqBody) => {
+    if (typeof reqBody !== 'string' || reqBody.length === 0) return '';
+    let body = reqBody;
+    if (body.startsWith('[Checkout-Proxy]Body modification ignored:')) {
+        const idx = body.indexOf(IGNORED_REWRITE_MARKER);
+        if (idx !== -1) {
+            body = body.slice(idx + IGNORED_REWRITE_MARKER.length);
+        }
+    }
+    return body;
+};
+
+export const buildCurlCommandFromEntry = (item, reqBody) => {
+    const method = (item.method || 'GET').toUpperCase();
+    const host = item.host || '';
+    const port = item.port != null ? String(item.port) : '';
+    const path = item.path || '/';
+    const protocol = item.protocol || '';
+    const proxyUrl = USE_NO_AGENT.includes(item.proxyUrl) ? null : item.proxyUrl;
+    const reqHeaders = { ...item.reqHeaders };
+
+    // Prefer the recorded `protocol` label (`http/1.1`, `https/1.1`, `h2`, etc.) over port heuristics so
+    // plain HTTP traffic on port 443 stays `http://host:443/...` instead of being forced to `https://`.
+    // Fall back to `port === '443'` only when `protocol` is absent.
+    const isHttps = protocol ? /^(?:https|wss|h2)\b/i.test(protocol) : port === '443';
+    const scheme = isHttps ? 'https' : 'http';
+    const defaultPort = isHttps ? '443' : '80';
+    const portStr = port && port !== defaultPort ? `:${port}` : '';
+    // Wrap bare IPv6 literals (`::1` -> `[::1]`) so the generated URL is valid for curl.
+    const formattedHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+    const url = `${scheme}://${formattedHost}${portStr}${path}`;
+
+    // Shell-safe single-quote escape: replace ' with '\''
+    const sq = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+
+    const parts = ['curl'];
+    parts.push('-i --insecure --compressed');
+
+    if (method !== 'GET') {
+        parts.push(`-X ${method}`);
+    }
+
+    parts.push(sq(url));
+    stripHopByHopHeaders(reqHeaders);
+    // Request headers:
+    //  - Skip HTTP/2 pseudo-headers (`:authority`, `:path`, ...).
+    //  - Skip `accept-encoding` (`--compressed` manages response compression negotiation) and `content-length`
+    //    (curl computes it from `--data-raw`).
+    //  - Skip `content-encoding`: Console stores `reqBody` as already-decompressed plaintext, and curl does
+    //    NOT auto-compress `--data-raw` when `-H 'Content-Encoding: gzip'` is passed (`--compressed` only
+    //    applies to responses). Keeping it would send plaintext bytes labeled as compressed, causing 400/500
+    //    decompression failures on the server.
+    for (const [key, value] of Object.entries(reqHeaders)) {
+        if (key.startsWith(':') || ['accept-encoding', 'content-length', 'content-encoding'].includes(key.toLowerCase()))
+            continue;
+        parts.push(`-H ${sq(`${key}: ${value}`)}`);
+    }
+
+    // Request body (with any Console rewrite-ignored diagnostic prefix stripped)
+    const cleanReqBody = sanitizeCurlReqBody(reqBody);
+    if (cleanReqBody.length > 0) {
+        parts.push(`--data-raw ${sq(cleanReqBody)}`);
+    }
+
+    // Upstream proxy
+    if (proxyUrl) {
+        parts.push(`--proxy ${sq(proxyUrl)}`);
+    }
+
+    return parts.join(' \\\n  ');
 };
 
 export const waitFor = (predicate, { interval = 10, timeout = 100 } = {}) => {

@@ -48,6 +48,8 @@ document.getElementById('btnClose').addEventListener('click', () => {
 
 document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
+        // Skip closing the window if an inner widget (e.g. Ace search box) already consumed Escape.
+        if (event.defaultPrevented) return;
         event.preventDefault();
         window.electronAPI.closeWindow(PROFILE_VIEWER_WINDOW_NAME);
     }

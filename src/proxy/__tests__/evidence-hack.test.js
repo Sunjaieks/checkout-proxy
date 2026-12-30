@@ -4,6 +4,7 @@
  */
 import fs from 'fs';
 import path from 'path';
+import vm from 'vm';
 import defaultConfig from '../../constant/default-config.json';
 import { getReusableHackFunctions } from '../../util/sharedUtil';
 import { compressToObject } from '../../generator/generator';
@@ -237,5 +238,444 @@ describe('injectEvidenceToolbarToBody: archive source and default config stay in
         expect(entry).toBeDefined();
         expect([entry.description, entry.body]).toEqual(compressed[NAME]);
         expect(entry.options).toEqual({ useBody: true });
+    });
+});
+
+describe('injectEvidenceToolbarToBody: compression and crisp header redraw', () => {
+    const MAX_BYTES = 2 * 1024 * 1024;
+
+    const runToolbarCapture = async ({
+        vw = 1440,
+        vh = 900,
+        scrollHeight = vh,
+        full = false,
+        download = false,
+        blobSize,
+        clipboardWrite
+    }) => {
+        const timers = new Set();
+        const intervals = new Set();
+        const canvases = [];
+        const downloads = [];
+        let clipboardResult = null;
+        let fakeNow = 1000;
+
+        const makeStyle = () => {
+            const props = new Map();
+            return {
+                cssText: '',
+                setProperty: (k, v) => props.set(k, v),
+                getPropertyValue: (k) => props.get(k) || '',
+                getPropertyPriority: () => '',
+                removeProperty: (k) => props.delete(k)
+            };
+        };
+
+        const makeNode = (tag) => {
+            const listeners = new Map();
+            const attrs = new Map();
+            const children = [];
+            const node = {
+                tagName: tag.toUpperCase(),
+                nodeType: 1,
+                className: '',
+                textContent: '',
+                disabled: false,
+                checked: false,
+                style: makeStyle(),
+                children,
+                isConnected: true,
+                classList: { add() {}, remove() {}, toggle() {} },
+                setAttribute: (k, v) => attrs.set(k, String(v)),
+                getAttribute: (k) => attrs.get(k),
+                hasAttribute: (k) => attrs.has(k),
+                removeAttribute: (k) => attrs.delete(k),
+                append: (...items) => children.push(...items),
+                appendChild: (item) => {
+                    children.push(item);
+                    return item;
+                },
+                remove: () => {},
+                addEventListener: (ev, fn) => {
+                    if (!listeners.has(ev)) listeners.set(ev, []);
+                    listeners.get(ev).push(fn);
+                },
+                removeEventListener: () => {},
+                dispatch: (ev, arg = {}) => (listeners.get(ev) || []).forEach((fn) => fn(arg)),
+                getBoundingClientRect: () => ({ left: 0, top: 0, right: 200, bottom: 40, width: 200, height: 40 }),
+                getAnimations: () => [],
+                attachShadow: () => {
+                    const shadow = makeNode('#shadow-root');
+                    shadow.adoptedStyleSheets = [];
+                    node.shadow = shadow;
+                    return shadow;
+                },
+                click: () => {
+                    if (tag === 'a') downloads.push({ href: node.href, download: node.download });
+                    node.dispatch('click');
+                }
+            };
+            if (tag === 'canvas') {
+                node.width = 0;
+                node.height = 0;
+                const record = {
+                    canvas: node,
+                    initialWidth: 0,
+                    initialHeight: 0,
+                    fillRects: [],
+                    texts: [],
+                    drawImages: [],
+                    blobs: []
+                };
+                canvases.push(record);
+                const ctx = {
+                    fillStyle: '',
+                    font: '',
+                    textBaseline: '',
+                    imageSmoothingEnabled: true,
+                    imageSmoothingQuality: '',
+                    measureText: (s) => ({ width: String(s).length * 8 }),
+                    fillRect: (x, y, w, h) => record.fillRects.push({ x, y, w, h, fillStyle: ctx.fillStyle }),
+                    fillText: (text, x, y) => record.texts.push({ text, x, y, font: ctx.font, fillStyle: ctx.fillStyle }),
+                    drawImage: (...args) => record.drawImages.push(args),
+                    createLinearGradient: () => ({ addColorStop() {} })
+                };
+                node.getContext = () => {
+                    if (node.width > 0 && node.height > 0 && record.initialWidth === 0) {
+                        record.initialWidth = node.width;
+                        record.initialHeight = node.height;
+                    }
+                    return ctx;
+                };
+                node.toBlob = (cb, type, quality) => {
+                    const size = blobSize({
+                        width: node.width,
+                        height: node.height,
+                        type,
+                        quality,
+                        callIndex: record.blobs.length
+                    });
+                    const blob = { size, type, quality, width: node.width, height: node.height };
+                    record.blobs.push(blob);
+                    cb(blob);
+                };
+            }
+            if (tag === 'video') {
+                node.videoWidth = vw;
+                node.videoHeight = vh;
+                let frameCb = null;
+                let nextHandle = 1;
+                node.play = async () => {};
+                node.requestVideoFrameCallback = (cb) => {
+                    frameCb = cb;
+                    const id = nextHandle++;
+                    const t = setTimeout(() => {
+                        timers.delete(t);
+                        if (frameCb === cb) {
+                            fakeNow += 120;
+                            cb(fakeNow);
+                        }
+                    }, 1);
+                    timers.add(t);
+                    return id;
+                };
+                node.cancelVideoFrameCallback = () => {
+                    frameCb = null;
+                };
+            }
+            return node;
+        };
+
+        const findInTree = (root, predicate) => {
+            if (!root || typeof root !== 'object') return null;
+            if (predicate(root)) return root;
+            for (const child of root.children || []) {
+                const hit = findInTree(child, predicate);
+                if (hit) return hit;
+            }
+            return null;
+        };
+
+        const docEl = makeNode('html');
+        docEl.scrollHeight = scrollHeight;
+        const body = makeNode('body');
+        body.scrollHeight = scrollHeight;
+        const track = {
+            readyState: 'live',
+            getSettings: () => ({ displaySurface: 'browser' }),
+            stop: () => {}
+        };
+        const stream = { getVideoTracks: () => [track], getTracks: () => [track] };
+
+        let clipDone = null;
+        const clipWritten = new Promise((resolve) => {
+            clipDone = resolve;
+        });
+
+        const sandbox = {
+            innerWidth: vw,
+            innerHeight: vh,
+            devicePixelRatio: 1,
+            isSecureContext: true,
+            scrollX: 0,
+            scrollY: 0,
+            scrollTo: (x, y) => {
+                sandbox.scrollX = x;
+                sandbox.scrollY = Math.min(y, Math.max(0, scrollHeight - vh));
+            },
+            addEventListener: () => {},
+            removeEventListener: () => {},
+            sessionStorage: { getItem: () => null, setItem: () => {} },
+            document: {
+                body,
+                documentElement: docEl,
+                createElement: (tag) => makeNode(tag),
+                createElementNS: (_ns, tag) => makeNode(tag),
+                querySelectorAll: () => [],
+                addEventListener: () => {}
+            },
+            MutationObserver: class {
+                observe() {}
+                disconnect() {}
+            },
+            navigator: {
+                userAgent: 'TestBrowser/1.0',
+                vendor: 'Google Inc.',
+                mediaDevices: { getDisplayMedia: async () => stream },
+                clipboard: {
+                    write:
+                        clipboardWrite ||
+                        (async (items) => {
+                            clipboardResult = await items[0].map['image/png'];
+                            clipDone();
+                        })
+                }
+            },
+            location: { href: 'https://www.example.com/checkout/confirm' },
+            performance: { now: () => fakeNow },
+            CSSStyleSheet: class {
+                replaceSync() {}
+            },
+            ResizeObserver: class {
+                observe() {}
+                disconnect() {}
+            },
+            ClipboardItem: class {
+                constructor(map) {
+                    this.map = map;
+                }
+            },
+            URL: { createObjectURL: () => 'blob:mock', revokeObjectURL: () => {} },
+            requestAnimationFrame: (cb) => {
+                const t = setTimeout(() => {
+                    timers.delete(t);
+                    fakeNow += 16;
+                    cb(fakeNow);
+                }, 0);
+                timers.add(t);
+            },
+            setTimeout: (fn, ms) => {
+                const t = setTimeout(
+                    () => {
+                        timers.delete(t);
+                        fakeNow += Math.max(16, ms || 0);
+                        fn();
+                    },
+                    Math.min(ms || 0, 5)
+                );
+                timers.add(t);
+                return t;
+            },
+            clearTimeout: (t) => {
+                clearTimeout(t);
+                timers.delete(t);
+            },
+            setInterval: (fn, ms) => {
+                const id = setInterval(fn, ms);
+                intervals.add(id);
+                return id;
+            },
+            clearInterval: (id) => {
+                clearInterval(id);
+                intervals.delete(id);
+            },
+            Date,
+            Math,
+            Object,
+            Array,
+            String,
+            Number,
+            Promise,
+            Error,
+            JSON,
+            isFinite
+        };
+        sandbox.window = sandbox;
+        sandbox.top = sandbox;
+
+        try {
+            vm.runInNewContext(scriptText(inject(DOC, 'http://proxy.example.com:8080')), sandbox);
+            const host = docEl.children.find((n) => n.tagName === 'CHECKOUT-PROXY-EVIDENCE');
+            const checkbox = findInTree(host.shadow, (n) => n.tagName === 'INPUT');
+            const labelPrefix = full ? 'Scroll screenshot' : 'Screenshot';
+            const shotBtn = findInTree(
+                host.shadow,
+                (n) => n.tagName === 'BUTTON' && n.getAttribute('aria-label')?.startsWith(labelPrefix)
+            );
+            const statusEl = findInTree(host.shadow, (n) => n.className.startsWith('status'));
+
+            checkbox.checked = download;
+            shotBtn.click();
+
+            // Wait until runCapture finishes (shotBtn re-enabled in finally).
+            for (let i = 0; i < 200 && shotBtn.disabled; i++) {
+                await new Promise((r) => setTimeout(r, 5));
+            }
+            if (!download) await Promise.race([clipWritten, new Promise((r) => setTimeout(r, 50))]);
+
+            const encodedCanvases = canvases.filter((c) => c.blobs.length > 0);
+            return { encodedCanvases, downloads, clipboardResult, status: statusEl.textContent };
+        } finally {
+            timers.forEach((t) => clearTimeout(t));
+            intervals.forEach((id) => clearInterval(id));
+        }
+    };
+
+    test('clipboard PNG over 2MB scales only the page area and redraws a sharp header with divider inside header', async () => {
+        const { encodedCanvases, clipboardResult, status } = await runToolbarCapture({
+            vw: 1440,
+            vh: 900,
+            download: false,
+            blobSize: ({ width, height }) => Math.round(width * height * 3)
+        });
+
+        expect(encodedCanvases.length).toBeGreaterThanOrEqual(2);
+        const orig = encodedCanvases[0];
+        const final = encodedCanvases[encodedCanvases.length - 1];
+
+        // Every attempt uses PNG with no JPEG quality argument.
+        for (const rec of encodedCanvases) {
+            expect(rec.blobs[0].type).toBe('image/png');
+            expect(rec.blobs[0].quality).toBeUndefined();
+        }
+        expect(clipboardResult.size).toBeLessThanOrEqual(MAX_BYTES);
+        expect(status).toMatch(/^Copied to clipboard\. \(reduced to \d+% to stay within 2MB\)$/);
+
+        // Divider fillRect sits strictly inside [0, headerH), never bleeding into the page area.
+        const origHeaderH = orig.initialHeight - 900;
+        const origDivider = orig.fillRects.find((r) => r.fillStyle === '#dee2e6');
+        expect(origDivider.y + origDivider.h).toBe(origHeaderH);
+
+        // Scaled canvas crops ONLY the page slice [origHeaderH, origHeight) and draws fresh crisp header text.
+        const drawCall = final.drawImages[0];
+        expect(drawCall[1]).toBe(0);
+        expect(drawCall[2]).toBe(origHeaderH);
+        expect(drawCall[3]).toBe(1440);
+        expect(drawCall[4]).toBe(900);
+        expect(final.texts.length).toBeGreaterThanOrEqual(4);
+        const fontPx = Number(/(\d+)px/.exec(final.texts[0].font)[1]);
+        expect(fontPx).toBeGreaterThanOrEqual(14);
+        expect(drawCall[6]).toBe(final.initialHeight - drawCall[8]);
+    });
+
+    test('download mode always encodes JPEG at quality 0.8 and redraws a sharp header when scaled down', async () => {
+        const { encodedCanvases, downloads, status } = await runToolbarCapture({
+            vw: 1440,
+            vh: 900,
+            download: true,
+            blobSize: ({ width, height }) => Math.round(width * height * 3)
+        });
+
+        expect(encodedCanvases.length).toBeGreaterThanOrEqual(2);
+        for (const rec of encodedCanvases) {
+            expect(rec.blobs[0].type).toBe('image/jpeg');
+            expect(rec.blobs[0].quality).toBe(0.8);
+        }
+        expect(downloads).toHaveLength(1);
+        expect(downloads[0].download).toMatch(/^evidence_\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}\.jpg$/);
+        expect(status).toMatch(/^Downloaded evidence_.*\.jpg \(reduced to \d+% to stay within 2MB\)$/);
+
+        const final = encodedCanvases[encodedCanvases.length - 1];
+        expect(final.blobs[0].size).toBeLessThanOrEqual(MAX_BYTES);
+        expect(final.texts.length).toBeGreaterThanOrEqual(4);
+    });
+
+    test('narrow-width fallback keeps canvas width >= 480px while still scaling and centering the page screenshot', async () => {
+        const { encodedCanvases, clipboardResult } = await runToolbarCapture({
+            vw: 1200,
+            vh: 900,
+            download: false,
+            // Force heavy scaling until scaled page width drops below 480px (~300px)
+            blobSize: ({ width, height }) => {
+                // Simulate page-dominant PNG size: white sidebars cost ~0 bytes
+                const approxPageArea = Math.min(width, 1200) * Math.max(1, height - 100);
+                return approxPageArea > 120000 ? Math.round(approxPageArea * 25) : 1000000;
+            }
+        });
+
+        expect(clipboardResult.size).toBeLessThanOrEqual(MAX_BYTES);
+        const final = encodedCanvases[encodedCanvases.length - 1];
+        const [, , , , , dx, , dw] = final.drawImages[0];
+        expect(dw).toBeLessThan(480);
+        expect(final.initialWidth).toBe(480);
+        expect(dx).toBe((480 - dw) >> 1);
+        expect(final.texts.length).toBeGreaterThanOrEqual(4);
+    });
+
+    test('narrow original viewport (< 480px) never widens beyond original width when scaled down', async () => {
+        const { encodedCanvases, clipboardResult } = await runToolbarCapture({
+            vw: 360,
+            vh: 800,
+            download: false,
+            blobSize: ({ height }) => (height > 650 ? MAX_BYTES * 3 : 1000000)
+        });
+
+        expect(clipboardResult.size).toBeLessThanOrEqual(MAX_BYTES);
+        const final = encodedCanvases[encodedCanvases.length - 1];
+        const [, , , , , dx, , dw] = final.drawImages[0];
+        expect(dw).toBeLessThan(360);
+        expect(final.initialWidth).toBe(360);
+        expect(dx).toBe((360 - dw) >> 1);
+    });
+
+    test('scroll screenshot (captureFull) uses makeFramed and redraws header sharply when JPEG 0.8 exceeds 2MB', async () => {
+        const { encodedCanvases, downloads, status } = await runToolbarCapture({
+            vw: 1440,
+            vh: 900,
+            scrollHeight: 2700,
+            full: true,
+            download: true,
+            blobSize: ({ width, height }) => Math.round(width * height * 1.2)
+        });
+
+        expect(encodedCanvases.length).toBeGreaterThanOrEqual(2);
+        const orig = encodedCanvases[0];
+        const origHeaderH = orig.initialHeight - 2700;
+        expect(orig.drawImages).toHaveLength(3);
+        expect(orig.drawImages[0][6]).toBe(origHeaderH);
+
+        const final = encodedCanvases[encodedCanvases.length - 1];
+        expect(final.blobs[0].type).toBe('image/jpeg');
+        expect(final.blobs[0].quality).toBe(0.8);
+        expect(final.blobs[0].size).toBeLessThanOrEqual(MAX_BYTES);
+        expect(final.drawImages[0][2]).toBe(origHeaderH);
+        expect(final.drawImages[0][4]).toBe(2700);
+        expect(final.texts.length).toBeGreaterThanOrEqual(4);
+        expect(downloads).toHaveLength(1);
+        expect(status).toMatch(/^Downloaded evidence_.*\.jpg \(reduced to \d+% to stay within 2MB\)$/);
+    });
+
+    test('clipboard write rejection surfaces failed:<native err.message> in status', async () => {
+        const { status } = await runToolbarCapture({
+            vw: 800,
+            vh: 600,
+            download: false,
+            blobSize: () => 50000,
+            clipboardWrite: async () => {
+                throw new Error('Document is not focused.');
+            }
+        });
+
+        expect(status).toBe('failed:Document is not focused.');
     });
 });

@@ -51,6 +51,22 @@ export function getInstallCommand(downloadPath) {
     throw new Error('Not supported by OS.');
 }
 
+// Build the manual CA trust command copied to the clipboard after downloading the Root CA:
+//  - Quote `"${downloadPath}"` on both platforms so paths containing spaces do not break the command.
+//  - Escape `commonName` with `[regex]::Escape(...)` in PowerShell because `CERT_COMMON_NAME` contains
+//    parentheses (`checkoutproxy.com(hostname)`), which PowerShell's `-match` regex operator otherwise
+//    treats as a capturing group rather than literal characters.
+export function getClipboardCaCommand(downloadPath, platform = os.platform(), commonName = CERT_COMMON_NAME) {
+    if (!downloadPath) return null;
+    if (platform === 'darwin') {
+        return `security delete-certificate -c "${commonName}" ~/Library/Keychains/login.keychain-db 2> /dev/null || true; security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db "${downloadPath}"`;
+    }
+    if (platform === 'win32') {
+        return `Get-ChildItem Cert: -Recurse | Where-Object {$_.Subject -match [regex]::Escape("${commonName}")} | Remove-Item 2>$null; certutil.exe -addstore -f "Root" "${downloadPath}"`;
+    }
+    return null;
+}
+
 export function execute(command) {
     const platform = os.platform();
     if (platform === 'darwin') {
@@ -70,7 +86,9 @@ export function executeCommand(command, isSudo) {
             (error, stdout, stderr) => {
                 if (error || stderr) {
                     logWarn(`Command failed to execute: ${command}`, stderr);
-                    reject(error || stderr);
+                    // Always reject with an `Error` instance (never a raw `stderr` string) so callers
+                    // reading `err.message` do not receive `undefined`.
+                    reject(error || new Error(String(stderr).trim() || 'Command failed'));
                 } else {
                     resolve(stdout);
                 }

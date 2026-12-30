@@ -13,12 +13,7 @@ import { URL } from 'node:url';
 import { pipeline } from 'node:stream';
 import {
     compileProfileRouting,
-    gethttpFixedRule,
-    gethttpsFixedRule,
     getUrlFactor,
-    getWildcardRule,
-    inHostBypassProxy,
-    inHostUsingProxy,
     isHttp,
     isRelativePath,
     findHeaderWithIgnoreCase,
@@ -477,7 +472,12 @@ const responseHackChain = (ruleHacks, hasRule) => {
 const responseChainWantsRequestBody = (ruleHacks) =>
     (ruleHacks || []).some((fn) => !fn?.[EVIDENCE_TOOLBAR_HACK] && wantsBody(fn, {}));
 
-const processBypassCorsAndUserHackForOption = (requestOrigin, requestOptions, hackResponseFunctions) => {
+export const processBypassCorsAndUserHackForOption = (
+    requestOrigin,
+    requestOptions,
+    hackResponseFunctions,
+    logPrefix = '[Proxy]'
+) => {
     const preflightHeaders = {
         'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD',
         'Access-Control-Allow-Headers':
@@ -488,12 +488,25 @@ const processBypassCorsAndUserHackForOption = (requestOrigin, requestOptions, ha
     if (requestOrigin) {
         preflightHeaders['Access-Control-Allow-Origin'] = requestOrigin;
         preflightHeaders['Access-Control-Allow-Credentials'] = 'true';
+        // Echoing a specific Origin requires `Vary: Origin` so caches do not reuse this preflight for other origins.
+        preflightHeaders['Vary'] = 'Origin';
     } else {
         preflightHeaders['Access-Control-Allow-Origin'] = '*';
     }
     const originalResponse = { code: 204, headers: preflightHeaders };
-    const hackedResponse = (hackResponseFunctions || []).reduce((acc, f) => f(requestOptions, acc), originalResponse);
-    return { code: hackedResponse?.code, headers: hackedResponse?.headers };
+    // Run through `runHackChain` (instead of bare `.reduce()`) so an exception inside a user
+    // `hackResponse` function is logged and skipped rather than rejecting the async request handler
+    // and leaving the browser's OPTIONS preflight hanging indefinitely.
+    const responseChain = runHackChain(hackResponseFunctions, originalResponse, (f, acc) => f(requestOptions, acc), {
+        requestOptions,
+        headers: preflightHeaders,
+        onError: (err) => logError(`${logPrefix} OPTIONS hackResponse function failed:`, err)
+    });
+    const hackedResponse = responseChain.result;
+    return {
+        code: hackedResponse?.code ?? 204,
+        headers: hackedResponse?.headers ?? preflightHeaders
+    };
 };
 
 const setHeaderNameIgnoreCase = (responseHeaders, headerKey, newValue) => {
@@ -657,12 +670,27 @@ const updateConsoleLogEntry = (id, updates, shouldLog) => {
     });
 };
 
-// Store body data for an entry
+// Console body storage — 3 tiers by input shape and size:
+//  1) `storeBodyData`:    low-level direct write for short, already-plain strings (empty strings or
+//                         fixed `[Checkout-Proxy]...` status/error notices). Performs no truncation
+//                         or off-heap wrapping; also used as the `<= 4KB` fast path of `storeFinalBody`.
+//  2) `storeBodyPayload`: raw wire-byte `{ __lazyBody }` descriptors from passthrough or abandoned-rewrite
+//                         streams. Keeps compressed bytes off-heap in lazy mode (or resolves them eagerly
+//                         in non-lazy mode) so decompression + charset decoding wait until inspection.
+//  3) `storeFinalBody`:   real HTTP request/response text already decoded into a JS string (after
+//                         `hackRequest`/`hackResponse` read or rewrote the body). Truncates to
+//                         `MAX_BODY_SIZE` and moves `> 4KB` text off the V8 heap as a `{ __lazyUtf8 }`
+//                         Buffer (UTF-8 is only a lossless internal container, unrelated to wire charset).
 const storeBodyData = (id, type, body, shouldLog) => {
     if (!shouldLog || !bodyStorageCallback || !id) return;
     bodyStorageCallback(id, type, body);
 };
 
+// Use when storing raw, un-decoded wire bytes wrapped in a `{ __lazyBody: true, buffer, ... }`
+// descriptor (passthrough traffic or abandoned body rewrites). In lazy mode (`bodyStorageLazyMode`),
+// stores the descriptor as-is so decompression and charset decoding are deferred until the user
+// inspects the entry in Request Console; otherwise resolves to a display string asynchronously.
+// Do NOT use for already-decoded body text (use `storeFinalBody`) or short notices (use `storeBodyData`).
 const storeBodyPayload = (id, type, payload, shouldLog) => {
     if (!shouldLog || !bodyStorageCallback || !id) return;
     if (bodyStorageLazyMode) {
@@ -912,8 +940,10 @@ const collectBodyFromStream = (stream, headers, logId, bodyType, shouldLog, { pr
         stored = true;
         cleanup();
         // Node's `Buffer.concat([singleBuf])` still allocates and copies a new Buffer; reuse
-        // `chunks[0]` directly on the common single-chunk path (e.g. `[prefetched.raw]`).
-        const buffer = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+        // `chunks[0]` directly on the common single-chunk path (e.g. `[prefetched.raw]`), except
+        // when `streamTooBig` sliced it via `subarray(0, room)` so long-lived `bodyStorage` never
+        // pins a larger backing `ArrayBuffer` (e.g. an 8 MB `prefetched.raw`).
+        const buffer = chunks.length === 1 && !streamTooBig ? chunks[0] : Buffer.concat(chunks);
         // Release chunk references early; actual decompression/charset decoding is deferred until viewed
         chunks.length = 0;
         storeLazyConsoleStreamBuffer(logId, bodyType, buffer, headers, shouldLog, {
@@ -942,34 +972,26 @@ const collectBodyFromStream = (stream, headers, logId, bodyType, shouldLog, { pr
         store(`[Checkout-Proxy]Stream error(${e?.message})...`);
     };
 
-    if (streamTooBig) {
-        setImmediate(() => storeResult(false));
+    // Skip attaching any stream listeners when `initialChunks` already hit the 3 MB Console cap
+    // (`streamTooBig`) or the stream has already ended/destroyed (`stream.readableEnded` after
+    // `readBodyForHacks` drained the stream, or `stream.destroyed` after an early abort).
+    if (streamTooBig || stream.readableEnded || stream.destroyed) {
+        storeResult(false);
         return;
     }
 
     stream.on('data', onData);
-
-    // Fix: for HTTP/2 body-less GET requests (endStream:true), the stream may have
-    // already ended by the time we attach listeners (race between endStream frame and
-    // async work like ALPN/profile lookup). In that case readableEnded is already true
-    // and the 'end' event will never fire again.
-    // Also attach 'close' as a fallback because some Node.js HTTP/2 Duplex streams
-    // emit 'close' without re-emitting 'end' (known quirk, see nodejs/node#40193).
-    if (stream.readableEnded) {
-        process.nextTick(() => storeResult(false));
-    } else {
-        stream.once('end', onEnd);
-        stream.once('close', onClose);
-
-        // Safety timeout: if storeResult is not called within 20 seconds,
-        // force-process whatever data we have and release memory.
-        bodyCollectTimer = setTimeout(() => {
-            bodyCollectTimer = null;
-            if (!stored) storeResult(true);
-        }, BODY_COLLECT_TIMEOUT_MS);
-    }
-
+    stream.once('end', onEnd);
+    stream.once('close', onClose);
     stream.once('error', onError);
+
+    // Safety timeout: if storeResult is not called within BODY_COLLECT_TIMEOUT_MS,
+    // force-process whatever data we have and release memory.
+    bodyCollectTimer = setTimeout(() => {
+        bodyCollectTimer = null;
+        if (!stored) storeResult(true);
+    }, BODY_COLLECT_TIMEOUT_MS);
+    bodyCollectTimer.unref?.();
 };
 
 // Set up request body collection
@@ -1033,6 +1055,10 @@ const overflowReason = (reason) => BODY_REWRITE_OVERFLOW_REASONS[reason] || reas
 // The ORIGINAL body is forwarded: show it decoded the way the Console decodes any body, below the
 // notice when a body change was given up for `reason`. `readChunks` were already read from
 // `stream`; a stream that has not ended yet is followed further while it is piped on.
+// Note: `[Checkout-Proxy]Body modification ignored` is only stored for the Request Console (never sent
+// on the wire) when `reason` is non-empty — i.e. a `useBody` hack attempted/failed a rewrite, or a
+// `planBodyRewrite` runtime transcode failed/overflowed. When `planBodyRewrite` statically returns
+// `null` (unsupported original/target codec), headers are rolled back silently with no Console banner.
 const storeForwardedBody = (stream, headers, readChunks, logId, bodyType, shouldLog, reason) =>
     collectBodyFromStream(stream, headers || {}, logId, bodyType, shouldLog, {
         prefix: reason ? ignoredNotice(reason) : '',
@@ -1055,6 +1081,12 @@ const failRewrite = (clientRes, upstream, err, logPrefix) => {
     safeDestroy(upstream, err, logPrefix);
 };
 
+// Use when storing a real request/response body that is already decoded into a JS string (e.g. after
+// `hackRequest`/`hackResponse` read or rewrote it). Enforces `MAX_BODY_SIZE` truncation and, in lazy
+// mode, packs strings `> 4KB` into an off-heap `{ __lazyUtf8: true, buffer }` wrapper (UTF-8 is only
+// an internal lossless encoding to save V8 heap memory, independent of the HTTP wire charset); smaller
+// strings fall through to `storeBodyData`. For raw wire bytes use `storeBodyPayload`; for short
+// internal notices or empty strings use `storeBodyData` directly.
 const storeFinalBody = (logId, type, text, shouldLog) => {
     if (!shouldLog || !bodyStorageCallback || !logId) return;
     const body = text.length > MAX_BODY_SIZE ? text.substring(0, MAX_BODY_SIZE) + BODY_TRUNCATION_SUFFIX : text;
@@ -1292,8 +1324,11 @@ const sendPrefetchedRequest = async ({
     if (prefetched.unread || prefetched.overflow) {
         const reason = chain.attempted ? prefetched.reason : null;
         storeForwardedBody(clientReq, originalHeaders, prefetched.chunks, logId, 'reqBody', shouldLog, reason);
-        if (prefetched.overflow) restoreEncodingHeaders(options.headers, originalHeaders);
-        if (clientRes.destroyed || clientRes.writableEnded) return;
+        // Roll back `Content-Encoding` / `charset` for BOTH `unread` (e.g. binary/unsupported codec)
+        // and `overflow`: original raw bytes are forwarded untouched, so any header-only encoding
+        // change made by `hackRequest` must be reverted and synced to Console `reqHeaders`.
+        restoreEncodingHeaders(options.headers, originalHeaders);
+        updateConsoleLogEntry(logId, { reqHeaders: options.headers }, shouldLog);
         const proxyReq = startProxyRequest();
         // Replay bytes already drained from clientReq before collectStream paused on overflow (empty when unread),
         // then resume & pipe the remaining stream to proxyReq (handling backpressure, errors, and final .end()).
@@ -1305,6 +1340,7 @@ const sendPrefetchedRequest = async ({
     if (settled.text === undefined) {
         if (settled.reason) logError(`${logPrefix} request body change ignored: ${settled.reason}`);
         restoreEncodingHeaders(options.headers, originalHeaders);
+        updateConsoleLogEntry(logId, { reqHeaders: options.headers }, shouldLog);
         storeForwardedBody(clientReq, originalHeaders, [prefetched.raw], logId, 'reqBody', shouldLog, settled.reason);
     } else {
         if (settled.changed) dropStaleRepresentationHeaders(options.headers);
@@ -1359,10 +1395,12 @@ const sendPrefetchedResponse = async ({
             storeForwardedBody(proxyRes, originalHeaders, prefetched.chunks, logId, 'resBody', shouldLog, reason);
             storeTrailersOnEnd(proxyRes, logId, shouldLog);
         }
-        if (prefetched.overflow) restoreEncodingHeaders(headers, originalHeaders);
-        if (clientRes.destroyed || clientRes.writableEnded) {
-            safeDestroy(proxyRes, null, logPrefix);
-            return;
+        // Roll back `Content-Encoding` / `charset` for BOTH `unread` and `overflow` whenever the
+        // response still carries a rewritable body (skipping 1xx/204/206/304 where no rewritten body
+        // is expected), and sync Console `resHeaders` with the headers actually sent downstream.
+        if (responseBodyRewritable(method, proxyRes.statusCode, code)) {
+            restoreEncodingHeaders(headers, originalHeaders);
+            updateConsoleLogEntry(logId, { resHeaders: headers }, shouldLog);
         }
         if (!writeRewrittenHead(clientRes, proxyRes, code, headers, logPrefix)) return;
         // Replay bytes already drained from proxyRes before collectStream paused on overflow (empty when unread),
@@ -1380,7 +1418,10 @@ const sendPrefetchedResponse = async ({
         // roll back Content-Encoding & charset so the headers match those raw bytes. When untouchedHeaders is
         // true, a hack turned the status into 1xx/204/206/304 (body not rewritable or omitted on the wire),
         // so keep the hack's headers as-is instead of overwriting them with originalHeaders.
-        if (!settled.untouchedHeaders) restoreEncodingHeaders(headers, originalHeaders);
+        if (!settled.untouchedHeaders) {
+            restoreEncodingHeaders(headers, originalHeaders);
+            updateConsoleLogEntry(logId, { resHeaders: headers }, shouldLog);
+        }
         storeForwardedBody(proxyRes, originalHeaders, [prefetched.raw], logId, 'resBody', shouldLog, settled.reason);
     } else {
         if (settled.changed) dropStaleRepresentationHeaders(headers);
@@ -1595,6 +1636,32 @@ const parseConnectTarget = (rawTarget) => {
     }
 };
 
+/**
+ * Parse an HTTPS / WSS request's `Host` header into `{ host, port }`, or return `null` when
+ * the header is malformed and no valid fallback authority is available (so the caller replies 400).
+ *
+ * Handling rules:
+ * - Bracketed IPv6 (`"[::1]"`, `"[::1]:8443"`): strips surrounding `[` `]` and validates an optional `:<digits>` port.
+ * - Hostname / IPv4 (`"example.com"`, `"example.com:8443"`): splits on `:`, rejecting empty hosts or
+ *   non-numeric ports (`":443"`, `"a:b:c"`). A trailing bare colon (`"example.com:"`) yields `port: undefined`.
+ * - Missing or blank `Host` (e.g. HTTP/1.0 inside a MITM TLS tunnel): falls back to `socket.mitmAuthority`
+ *   (the `{ hostname, port }` recorded from the outer `CONNECT` request) or TLS SNI (`socket.servername`).
+ *
+ * @param {string | undefined} hostHeader - Raw `Host` header value from the incoming request.
+ * @param {{ mitmAuthority?: { hostname?: string, port?: string }, servername?: string } | undefined} socket
+ *   Client TLS socket carrying optional MITM authority / SNI fallback metadata.
+ * @returns {{ host: string, port: string | undefined } | null}
+ *   Parsed unbracketed `host` and digit-string `port` (or `undefined` if omitted), or `null` if invalid/missing.
+ *
+ * @example
+ * parseHostHeader('api.example.com:8443', socket)      // => { host: 'api.example.com', port: '8443' }
+ * parseHostHeader('[::1]:8443', socket)                // => { host: '::1', port: '8443' }
+ * parseHostHeader('[2001:db8::1]', socket)             // => { host: '2001:db8::1', port: undefined }
+ * parseHostHeader(undefined, { mitmAuthority: { hostname: 'a.test', port: '443' } })
+ * // => { host: 'a.test', port: '443' }
+ * parseHostHeader(':443', socket)                      // => null
+ * parseHostHeader('bad:host:443', socket)              // => null
+ */
 const parseHostHeader = (hostHeader, socket) => {
     const raw = typeof hostHeader === 'string' ? hostHeader.trim() : '';
     if (raw) {
@@ -1631,19 +1698,9 @@ const upgradeRoute = (profile, compiledRouting, host, port, secure) => {
             ? compiledRouting.matchHttpsRule(host, port || defaultPort)
             : compiledRouting.matchHttpRule(host, port || defaultPort)
         : null;
-    const mapping = matched
-        ? matched.rule
-        : (() => {
-              const fixedRules = secure ? gethttpsFixedRule(profile) : gethttpFixedRule(profile);
-              return fixedRules[`${host}:${port || defaultPort}`] || getWildcardRule(fixedRules, host, port || defaultPort);
-          })();
-    const urlFactor = matched ? matched.urlFactor : getUrlFactor(mapping?.target);
-    const usingProxy =
-        !mapping &&
-        !!profile &&
-        (compiledRouting
-            ? compiledRouting.isUsingProxy(host)
-            : inHostUsingProxy(profile, host) && !inHostBypassProxy(profile, host));
+    const mapping = matched?.rule;
+    const urlFactor = matched?.urlFactor;
+    const usingProxy = !mapping && Boolean(compiledRouting?.isUsingProxy(host));
     const protocol = (secure ? urlFactor?.protocol !== 'http' : urlFactor?.protocol === 'https') ? 'https' : 'http';
     const hostname = urlFactor?.host || host;
     const targetPort = urlFactor?.port || port || (protocol === 'https' ? '443' : '80');
@@ -1896,11 +1953,7 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                 logInfo(`[HTTP Proxy][${hostname}:${port}] CONNECT request received.`);
                 const httpsMatched = compiledRouting ? compiledRouting.matchHttpsRule(hostname, port) : null;
                 const httpMatched = compiledRouting ? compiledRouting.matchHttpRule(hostname, port) : null;
-                const usingProxy =
-                    !!profile &&
-                    (compiledRouting
-                        ? compiledRouting.isUsingProxy(hostname)
-                        : inHostUsingProxy(profile, hostname) && !inHostBypassProxy(profile, hostname));
+                const usingProxy = Boolean(compiledRouting?.isUsingProxy(hostname));
                 const hasHttpsRule = !!httpsMatched || usingProxy; // for https:// and wss://
                 const hasHttpRule = !!httpMatched || usingProxy; // for http:// and ws://
 
@@ -2087,16 +2140,22 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                     if (cliHead?.length) {
                         route(cliHead);
                     } else {
-                        // Timeout protection: after sending `200 Connection Established`, `cliSoc` is
-                        // between servers while waiting for the first byte to sniff TLS vs plaintext.
-                        // Without a timer, a silent client would keep `cliSoc` open indefinitely.
+                        // Timeout protection (`sniffTimer`): after sending `200 Connection Established`,
+                        // `cliSoc` is between servers while waiting for the client's first byte to sniff
+                        // TLS (`0x16`) vs plaintext, so neither server's `requestTimeout` applies yet.
+                        // Without this timer, a silent client would hold `cliSoc` open indefinitely.
                         sniffTimer = setTimeout(() => {
                             sniffTimer = null;
+                            // `socket.off()` (alias for `removeListener()`) detaches the pending sniff
+                            // listeners before tearing down `cliSoc` so no late `data`/`error`/`close`
+                            // event can still trigger `route` or duplicate cleanup.
                             cliSoc.off('data', route);
                             cliSoc.off('error', onEarlyError);
                             cliSoc.off('close', onEarlyClose);
                             safeDestroy(cliSoc, null, `[HTTP Proxy][${hostname}:${port}]`);
                         }, MITM_HANDSHAKE_TIMEOUT_MS);
+                        // `unref()` tells Node's event loop not to keep the process alive solely for this
+                        // timer (e.g. during shutdown or test exit); `?.()` guards against mocked numeric IDs.
                         sniffTimer.unref?.();
                         cliSoc.once('data', route);
                     }
@@ -2147,16 +2206,8 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                 logInfo(`[HTTP Proxy][${targetHost}:${targetPort}] request received.`);
                 let agentUrl;
                 const matched = compiledRouting ? compiledRouting.matchHttpRule(targetHost, targetPort || '80') : null;
-                const mapping = matched
-                    ? matched.rule
-                    : (() => {
-                          const httpFixedRule = gethttpFixedRule(profile);
-                          return (
-                              httpFixedRule[`${targetHost}:${targetPort || '80'}`] ||
-                              getWildcardRule(httpFixedRule, targetHost, targetPort || '80')
-                          );
-                      })();
-                const urlFactor = matched ? matched.urlFactor : getUrlFactor(mapping?.target);
+                const mapping = matched?.rule;
+                const urlFactor = matched?.urlFactor;
                 //default is http
                 const isTargetHttps = urlFactor?.protocol === 'https';
                 let hasRule = false;
@@ -2168,13 +2219,9 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                         if (mapping.customizedProxy) {
                             agentUrl = mapping.customizedProxy;
                         }
-                    } else if (
-                        compiledRouting
-                            ? compiledRouting.isUsingProxy(targetHost)
-                            : inHostUsingProxy(profile, targetHost) && !inHostBypassProxy(profile, targetHost)
-                    ) {
+                    } else if (compiledRouting?.isUsingProxy(targetHost)) {
                         hasRule = true;
-                        agentUrl = profile?.proxy?.proxyUrl;
+                        agentUrl = profile.proxy?.proxyUrl;
                     }
                 }
                 targetPort = targetPort || (isTargetHttps ? '443' : '80');
@@ -2201,7 +2248,8 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                     const hackedResponse = processBypassCorsAndUserHackForOption(
                         requestOrigin,
                         changeableOptions,
-                        mapping?.hackResponse
+                        mapping?.hackResponse,
+                        `[HTTP Proxy][${targetHost}:${targetPort}]`
                     );
                     if (profile?.fromGlobal?.addAgentHeader) {
                         hackedResponse.headers = {
@@ -2218,8 +2266,25 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                     );
                     storeBodyData(logId, 'reqBody', '[Checkout-Proxy]Ignored...', recording);
                     storeBodyData(logId, 'resBody', '', recording);
-                    clientRes.writeHead(hackedResponse.code, hackedResponse.headers);
-                    clientRes.end();
+                    // Guard `writeHead` in case a `hackResponse` function returned an invalid status
+                    // code or header value; reply 502 instead of letting an unhandled rejection hang the preflight.
+                    try {
+                        clientRes.writeHead(hackedResponse.code, hackedResponse.headers);
+                        clientRes.end();
+                    } catch (e) {
+                        logError(
+                            `[HTTP Proxy][${targetHost}:${targetPort}] OPTIONS writeHead failed: ${e?.code || ''} ${e?.message || e}`
+                        );
+                        if (!clientRes.headersSent) {
+                            clientRes.writeHead(502, { 'Content-Type': 'text/plain' });
+                        }
+                        clientRes.end(
+                            `[Checkout-Proxy]Http Proxy error: failed to write OPTIONS response headers.\nerror:${JSON.stringify({
+                                code: e?.code,
+                                message: e?.message
+                            })}`
+                        );
+                    }
                     return;
                 }
 
@@ -2243,13 +2308,23 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                 });
                 const hackedOptions = requestChain.result ?? {};
                 const logPrefix = `[HTTP Proxy][${hackedOptions.hostname}:${hackedOptions.port}]`;
+                const hasReqBody = requestHasBody(clientReq.headers);
                 const requestPlan = prefetchedRequest
                     ? null
                     : planBodyRewrite({
                           originalHeaders: clientReq.headers,
                           finalHeaders: hackedOptions.headers,
-                          hasBody: requestHasBody(clientReq.headers)
+                          hasBody: hasReqBody
                       });
+                // `planBodyRewrite` returns `null` not only when encoding/charset is unchanged, but also
+                // when original bytes cannot be decoded (`!decode`, e.g. binary or unsupported charset) or
+                // the new header asks for an unsupported target (`!encode`, e.g. `charset=gbk` or removed
+                // `Content-Type` when original declared a charset). Since the original bytes will be piped
+                // untouched, call `restoreEncodingHeaders` unconditionally when `hasReqBody && !requestPlan`;
+                // it is idempotent (a no-op when normalized encoding/charset did not change).
+                if (!prefetchedRequest && hasReqBody && !requestPlan) {
+                    restoreEncodingHeaders(hackedOptions.headers, clientReq.headers);
+                }
 
                 const options = {
                     ...hackedOptions,
@@ -2280,7 +2355,6 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                     if (clientRes.destroyed) reqBodyHolder.release();
                     else clientRes.once('close', () => reqBodyHolder.release());
                 }
-                const hasReqBody = requestHasBody(clientReq.headers);
                 const reqDecodeCodec =
                     !requestPlan && !prefetchedRequest && reqBodyHolder ? decodeCodecOf(clientReq.headers).codec : null;
                 const willTapReqStream = Boolean(reqBodyHolder && hasReqBody && reqDecodeCodec);
@@ -2350,6 +2424,24 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                             onError: (err) => logError(`${logPrefix} hackResponse function failed:`, err)
                         });
                         const hackedResponse = responseChain.result;
+                        const hasResBody = responseBodyRewritable(
+                            hackedOptions.method,
+                            proxyRes.statusCode,
+                            hackedResponse?.code
+                        );
+                        const responsePlan = prefetchedResponse
+                            ? null
+                            : planBodyRewrite({
+                                  originalHeaders: proxyRes.headers,
+                                  finalHeaders: hackedResponse?.headers,
+                                  hasBody: hasResBody
+                              });
+                        // Mirror the request-side rollback: if `planBodyRewrite` returned `null` because
+                        // `!decode` or `!encode` (unsupported original/target encoding or charset), restore
+                        // original encoding headers before logging/sending so headers match the untouched bytes.
+                        if (!prefetchedResponse && hasResBody && !responsePlan) {
+                            restoreEncodingHeaders(hackedResponse?.headers, proxyRes.headers);
+                        }
 
                         // Update console log with protocol version, http code and response headers
                         updateConsoleLogEntry(
@@ -2377,11 +2469,6 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                             }).catch((e) => failRewrite(clientRes, proxyRes, e, logPrefix));
                             return;
                         }
-                        const responsePlan = planBodyRewrite({
-                            originalHeaders: proxyRes.headers,
-                            finalHeaders: hackedResponse?.headers,
-                            hasBody: responseBodyRewritable(hackedOptions.method, proxyRes.statusCode, hackedResponse?.code)
-                        });
                         if (responsePlan) {
                             sendRewrittenResponse({
                                 proxyRes,
@@ -2578,16 +2665,8 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                 let targetPort = parsedHost.port;
                 let agentUrl;
                 const matched = compiledRouting ? compiledRouting.matchHttpsRule(targetHost, targetPort || '443') : null;
-                const mapping = matched
-                    ? matched.rule
-                    : (() => {
-                          const httpsFixedRule = gethttpsFixedRule(profile);
-                          return (
-                              httpsFixedRule[`${targetHost}:${targetPort || '443'}`] ||
-                              getWildcardRule(httpsFixedRule, targetHost, targetPort || '443')
-                          );
-                      })();
-                const urlFactor = matched ? matched.urlFactor : getUrlFactor(mapping?.target);
+                const mapping = matched?.rule;
+                const urlFactor = matched?.urlFactor;
                 //default is https
                 const isTargetHttp = urlFactor?.protocol === 'http';
                 let hasRule = false;
@@ -2599,11 +2678,7 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                         if (mapping.customizedProxy) {
                             agentUrl = mapping.customizedProxy;
                         }
-                    } else if (
-                        compiledRouting
-                            ? compiledRouting.isUsingProxy(targetHost)
-                            : inHostUsingProxy(profile, targetHost) && !inHostBypassProxy(profile, targetHost)
-                    ) {
+                    } else if (compiledRouting?.isUsingProxy(targetHost)) {
                         hasRule = true;
                         agentUrl = profile.proxy?.proxyUrl;
                     }
@@ -2633,7 +2708,8 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                     const hackedResponse = processBypassCorsAndUserHackForOption(
                         requestOrigin,
                         changeableOptions,
-                        mapping?.hackResponse
+                        mapping?.hackResponse,
+                        `[HTTPS Proxy][${targetHost}:${targetPort}]`
                     );
                     if (profile?.fromGlobal?.addAgentHeader) {
                         hackedResponse.headers = {
@@ -2650,8 +2726,27 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                     );
                     storeBodyData(logId, 'reqBody', '[Checkout-Proxy]Ignored...', recording);
                     storeBodyData(logId, 'resBody', '', recording);
-                    clientRes.writeHead(hackedResponse.code, hackedResponse.headers);
-                    clientRes.end();
+                    // Guard `writeHead` in case a `hackResponse` function returned an invalid status
+                    // code or header value; reply 502 instead of letting an unhandled rejection hang the preflight.
+                    try {
+                        clientRes.writeHead(hackedResponse.code, hackedResponse.headers);
+                        clientRes.end();
+                    } catch (e) {
+                        logError(
+                            `[HTTPS Proxy][${targetHost}:${targetPort}] OPTIONS writeHead failed: ${e?.code || ''} ${e?.message || e}`
+                        );
+                        if (!clientRes.headersSent) {
+                            clientRes.writeHead(502, { 'Content-Type': 'text/plain' });
+                        }
+                        clientRes.end(
+                            `[Checkout-Proxy]Https proxy error: failed to write OPTIONS response headers.\nerror:${JSON.stringify(
+                                {
+                                    code: e?.code,
+                                    message: e?.message
+                                }
+                            )}`
+                        );
+                    }
                     return;
                 }
                 const requestedAt = new Date();
@@ -2674,13 +2769,23 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                 });
                 const hackedOptions = requestChain.result ?? {};
                 const logPrefix = `[HTTPS Proxy][${hackedOptions.hostname}:${hackedOptions.port}]`;
+                const hasReqBody = requestHasBody(clientReq.headers);
                 const requestPlan = prefetchedRequest
                     ? null
                     : planBodyRewrite({
                           originalHeaders: clientReq.headers,
                           finalHeaders: hackedOptions.headers,
-                          hasBody: requestHasBody(clientReq.headers)
+                          hasBody: hasReqBody
                       });
+                // `planBodyRewrite` returns `null` not only when encoding/charset is unchanged, but also
+                // when original bytes cannot be decoded (`!decode`, e.g. binary or unsupported charset) or
+                // the new header asks for an unsupported target (`!encode`, e.g. `charset=gbk` or removed
+                // `Content-Type` when original declared a charset). Since the original bytes will be piped
+                // untouched, call `restoreEncodingHeaders` unconditionally when `hasReqBody && !requestPlan`;
+                // it is idempotent (a no-op when normalized encoding/charset did not change).
+                if (!prefetchedRequest && hasReqBody && !requestPlan) {
+                    restoreEncodingHeaders(hackedOptions.headers, clientReq.headers);
+                }
 
                 const options = {
                     ...hackedOptions,
@@ -2711,7 +2816,6 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                     if (clientRes.destroyed) reqBodyHolder.release();
                     else clientRes.once('close', () => reqBodyHolder.release());
                 }
-                const hasReqBody = requestHasBody(clientReq.headers);
                 const reqDecodeCodec =
                     !requestPlan && !prefetchedRequest && reqBodyHolder ? decodeCodecOf(clientReq.headers).codec : null;
                 const willTapReqStream = Boolean(reqBodyHolder && hasReqBody && reqDecodeCodec);
@@ -2782,6 +2886,24 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                             onError: (err) => logError(`${logPrefix} hackResponse function failed:`, err)
                         });
                         const hackedResponse = responseChain.result;
+                        const hasResBody = responseBodyRewritable(
+                            hackedOptions.method,
+                            proxyRes.statusCode,
+                            hackedResponse?.code
+                        );
+                        const responsePlan = prefetchedResponse
+                            ? null
+                            : planBodyRewrite({
+                                  originalHeaders: proxyRes.headers,
+                                  finalHeaders: hackedResponse?.headers,
+                                  hasBody: hasResBody
+                              });
+                        // Mirror the HTTP request/response rollback: restore original `Content-Encoding` /
+                        // `charset` when `planBodyRewrite` returns `null` (idempotent if unchanged; reverts
+                        // unsupported `!decode`/`!encode` edits so headers match the piped raw bytes).
+                        if (!prefetchedResponse && hasResBody && !responsePlan) {
+                            restoreEncodingHeaders(hackedResponse?.headers, proxyRes.headers);
+                        }
 
                         // Update console log with protocol version, http code and response headers
                         updateConsoleLogEntry(
@@ -2809,11 +2931,6 @@ export const getStartServers = (errorStateCallback, serverErrorCallback) => {
                             }).catch((e) => failRewrite(clientRes, proxyRes, e, logPrefix));
                             return;
                         }
-                        const responsePlan = planBodyRewrite({
-                            originalHeaders: proxyRes.headers,
-                            finalHeaders: hackedResponse?.headers,
-                            hasBody: responseBodyRewritable(hackedOptions.method, proxyRes.statusCode, hackedResponse?.code)
-                        });
                         if (responsePlan) {
                             sendRewrittenResponse({
                                 proxyRes,

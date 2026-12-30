@@ -7,12 +7,12 @@ class ConfigForm {
                 <p><b>Merge behavior</b> 🧩</p>
                 <ul>
                     <li>
-                        If a rule key(domain:port) exists only in the global profile → it is copied into the profile.
+                        If a rule key(domain:port) exists only in global profile(s) → it is copied into the profile. When multiple global profiles define the same key, the first one supplies non-hack fields and their hacks run in list order.
                     </li>
                     <li>
                         If the same key(domain:port) exists in both → 
-                          <ul>Only <code>hackRequest</code>/<code>hackResponse</code> are merged. And global's one runs first </ul>
-                          <ul>Other fields(<code>target</code>, <code>customizedProxy</code>, <code>keepHostHeader</code>, <code>bypassCors</code>) in the rule of global profile are <b>IGNORED</b>.</ul>
+                          <ul>Only <code>hackRequest</code>/<code>hackResponse</code> are merged in order: global profile(s) first, then the individual profile.</ul>
+                          <ul>Other fields(<code>target</code>, <code>customizedProxy</code>, <code>keepHostHeader</code>, <code>bypassCors</code>) in the rule of global profile(s) are <b>IGNORED</b>.</ul>
                     </li>
                 </ul>`;
     static HELP_CONTENT = {
@@ -22,22 +22,22 @@ class ConfigForm {
                 <p>🧪 Define reusable JavaScript functions called from fixed rules' <code>hackRequest</code> / <code>hackResponse</code> arrays as <code>functionName(initArgs)</code>.</p>
                 <p><b>Syntax</b> ✍️</p>
                 <ul>
-                    <li>Each item <b>must</b> define <b>one</b> nested arrow function expression whose return value is also an arrow function — even when taking no initialization arguments:
+                    <li>Each item <b>must</b> define <b>one</b> nested arrow function expression whose return value is also an arrow function:
                         <pre class="config-form-help-pre"><code>/** Optional JSDoc description */
 const myHack = () => (requestOptions) => {
   return requestOptions;
 };</code></pre>
                     </li>
-                    <li>Top-level <code>function</code> keyword definitions and single-level arrow functions (e.g. <code>const f = (req) => req</code>) are rejected on tab switch or save.</li>
+                    <li>Top-level <code>function</code> keyword definitions, single-level arrow functions (e.g. <code>const f = (req) => req</code>), and <code>async</code> arrow functions (outer or inner) are rejected on tab switch or save.</li>
                     <li>Function names cannot start with <code>__</code> and must be unique.</li>
                 </ul>
                 <p><b>Controls</b> ⚙️</p>
                 <ul>
                     <li><code>useBody</code> 📦 Enable <b>only</b> when the function reads or modifies <code>requestOptions.body</code> / <code>originalResponse.body</code>. When enabled, the proxy buffers and decodes text bodies before running the hack chain; leave unchecked for header/cookie/routing hacks so bodies stream untouched.</li>
                     <li><b>Maximize</b> ⤢ Double-click or click the maximize button the function title area to expand or collapse editor.</li>
-                    <li><b>Autocomplete</b> ✨ Type <code>requestOptions.</code> / <code>originalResponse.</code> (or your own inner parameter names such as <code>req.</code> / <code>res.</code>) for field suggestions and type tooltips; press <code>Ctrl+Space</code> to trigger manually.</li>
+                    <li><b>Autocomplete</b> ✨ Type anything for field suggestions and type tooltips; press <code>Ctrl+Space</code> to trigger manually.</li>
                 </ul>
-                <p>💡 A leading JSDoc comment is optional, but keeping it clear lets AI assistants (via MCP) understand your function's parameters and call it safely.</p>
+                <p>💡 A leading JSDoc comment is optional, but it's useful for AI agent (via MCP).</p>
             `
         },
         ai: {
@@ -50,7 +50,7 @@ const myHack = () => (requestOptions) => {
                     <li><code>mcpEnabled</code> Turn the MCP server on/off. Changes apply after you save.</li>
                     <li><code>mcpPort</code> 🔌 The loopback port the MCP server listens on (1-65535, default <code>${MCP_DEFAULT_PORT}</code>).</li>
                 </ul>
-                <p>An AI client can start a profile (optionally with <code>toBeDecided</code> values), stop the proxy, switch to Direct Connect, list profiles, and inspect the effective profile.</p>
+                <p>An AI client can start/stop profiles (optionally with <code>toBeDecided</code> values), switch to Direct Connect, list profiles, inspect the effective profile or full configuration, and (with your approval) manage profiles, shared <code>globalSettings</code>, and reusable hack functions.</p>
                 <p><b>Add this to your AI tool's MCP settings</b> 🔌</p>
                 <pre class="config-form-help-pre"><code>"mcpServers": {
     "checkout-proxy-mcp": {
@@ -90,7 +90,7 @@ const myHack = () => (requestOptions) => {
                 <p><b>Where placeholders work</b> ✅</p>
                 <ul>
                     <li>Profile name</li>
-                    <li><code>proxy.proxyUrl</code></li>
+                    <li><code>proxy.proxyUrl</code> &amp; <code>proxy.globalProfile</code></li>
                     <li><code>hostUsingProxy</code> / <code>hostBypassProxy</code></li>
                     <li>Fixed-rule keys (host[:port])</li>
                     <li>Fixed-rule values: <code>target</code>, <code>customizedProxy</code>, hacks, etc.</li>
@@ -128,11 +128,12 @@ const myHack = () => (requestOptions) => {
                 <p><b>Key format</b> 🔑</p>
                 <ul>
                     <li>
-                        Port is optional while editing: <code>example.com</code> → auto becomes <code>example.com:80</code> (HTTP) or <code>example.com:443</code> (HTTPS) when starting.
+                        Each rule matches a <b>single port</b>. Port is optional while editing: <code>example.com</code> → auto becomes <code>example.com:80</code> (HTTP) or <code>example.com:443</code> (HTTPS) when starting.
                     </li>
                     <li>
-                        Wildcard <code>*</code> must be at the beginning/end of the domain part (also allowed right before <code>:port</code>), e.g.
-                        <code>*.example.com:443</code>, <code>api.*:443</code>
+                        Wildcard <code>*</code> is allowed only at the beginning and/or end of the <b>domain</b> part, e.g.
+                        <code>*.example.com:443</code>, <code>api.*:443</code>, <code>api.*:{{port}}</code>.
+                        Wildcards are <b>not</b> allowed in the port (<code>example.com:*</code> is rejected); port must be omitted, <code>1-65535</code>, or a <code>{{placeholder}}</code>.
                     </li>
                 </ul>
 
@@ -149,7 +150,7 @@ const myHack = () => (requestOptions) => {
                     <li>
                         <code>customizedProxy</code> 🚇 Secondary upstream proxy for this rule.
                         <br/>
-                        Supports <code>http://</code> and <code>https://</code> (basic auth allowed: <code>https://user:pass@proxy:port</code>).
+                        Supports <code>http://</code>, <code>https://</code>, and SOCKS (<code>socks</code>/<code>socks4</code>/<code>socks4a</code>/<code>socks5</code>/<code>socks5h</code>; auth allowed, e.g. <code>https://user:pass@proxy:port</code>).
                     </li>
                     <li><code>keepHostHeader</code> 🧷 Keep the original <code>Host</code> header (default: off).</li>
                     <li>
@@ -221,16 +222,17 @@ const myHack = () => (requestOptions) => {
                     <li>
                         <code>proxyUrl</code> 🌐 Upstream proxy URL.
                         <br/>
-                        Supports <code>http://</code> and <code>https://</code> (basic auth allowed: <code>https://user:pass@proxy:port</code>).
+                        Supports <code>http://</code>, <code>https://</code>, and SOCKS (<code>socks</code>/<code>socks4</code>/<code>socks4a</code>/<code>socks5</code>/<code>socks5h</code>; auth allowed, e.g. <code>https://user:pass@proxy:port</code>).
                     </li>
                     <li><code>hostUsingProxy</code> ✅ Hosts that should use <code>proxyUrl</code> (one per line).</li>
                     <li><code>hostBypassProxy</code> ⛔️ Hosts that should bypass proxy (one per line).</li>
                 </ul>
 
-                <p><b>Patterns</b> ✨</p>
+                <p><b>Patterns &amp; behaviour</b> ✨</p>
                 <ul>
-                    <li>Wildcard <code>*</code> at the beginning or end, e.g. <code>*.example.com</code></li>
-                    <li>Reqeusts whose target is Local hosts (<code>localhost</code>, <code>127.0.0.1</code>, <code>::1</code>) are never sent to an upstream proxy.</li>
+                    <li>Wildcard <code>*</code> at the beginning or end of the hostname, e.g. <code>*.example.com</code>.</li>
+                    <li>Matches <b>hostname only across all ports</b> (HTTP/HTTPS/WS/WSS) — do <b>not</b> include <code>:port</code> (e.g. <code>example.com:8080</code> will never match). Bracketed IPv6 like <code>[::1]</code> is normalized to <code>::1</code>.</li>
+                    <li>Local hosts (<code>localhost</code>, <code>127.0.0.1</code>, <code>::1</code>) are <b>not</b> automatically excluded — if matched by <code>hostUsingProxy</code> (e.g. <code>*</code>), they are sent to <code>proxyUrl</code> unless listed in <code>hostBypassProxy</code> (browsers/OS proxy settings may still bypass loopback before reaching this app).</li>
                 </ul>
 
                 <p><b>Overall priority</b> ⭐️</p>
@@ -697,11 +699,13 @@ const myHack = () => (requestOptions) => {
         const mcpPortEl = form.querySelector('[data-path="ai.mcpPort"]');
         const guiCommandEl = form.querySelector('[data-path="ai.guiCommand"]');
         const guiPortEl = form.querySelector('[data-path="ai.guiPort"]');
+        const mcpPortRaw = (mcpPortEl?.value || '').trim();
         // guiPort is the plain port AI Desktop serves on. Keep empty (unconfigured) when blank.
         const guiPortRaw = (guiPortEl?.value || '').trim();
         return {
             mcpEnabled: !!mcpEnabledEl?.checked,
-            mcpPort: parseInt(mcpPortEl?.value ?? MCP_DEFAULT_PORT, 10),
+            // Fall back to `MCP_DEFAULT_PORT` when blank — `parseInt('', 10)` would produce `NaN` and fail save validation.
+            mcpPort: mcpPortRaw === '' ? MCP_DEFAULT_PORT : parseInt(mcpPortRaw, 10),
             guiCommand: (guiCommandEl?.value || '').trim(),
             guiPort: guiPortRaw === '' ? '' : parseInt(guiPortRaw, 10)
         };

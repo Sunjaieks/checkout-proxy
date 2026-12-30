@@ -237,6 +237,8 @@ document.getElementById('btnAbort').addEventListener('click', () => {
 
 document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
+        // Skip closing the window if a child widget (e.g. Ace search box or modal) already handled Escape.
+        if (event.defaultPrevented) return;
         window.electronAPI.closeWindow(PROFILE_EDITOR_WINDOW_NAME);
     }
 });

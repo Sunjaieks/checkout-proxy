@@ -17,8 +17,7 @@ import DEFAULT_CONFIG from '../constant/default-config.json' with { type: 'json'
 import {
     checkGlobalSettings,
     checkProfile,
-    compileProfileRouting,
-    createHackFunction,
+    decodeUrlEucJpText,
     getAiGuiSettings,
     getMcpServerSettings,
     isMcpServerSettingsChanged,
@@ -34,10 +33,11 @@ import {
 } from '../util/sharedUtil.js';
 import { createSerialQueue } from './proxy-op-queue.js';
 import { createBodyStorage } from './body-storage.js';
+import { prepareProfile } from './prepare-profile.js';
 import {
     activateTool,
-    CERT_COMMON_NAME,
     execute,
+    getClipboardCaCommand,
     getInstallCommand,
     getResourceFilePath,
     getUserDataPath,
@@ -231,16 +231,29 @@ const afterStopServer = () => {
 };
 
 function loadConfig() {
+    evidenceModeEnabled = getEvidenceMode() === true;
     try {
         if (fs.existsSync(configFilePath)) {
             const fileData = fs.readFileSync(configFilePath, 'utf-8');
             currentConfig[0] = JSON.parse(fileData);
             // upgradeConfigV3ToV4AndSave(currentConfig[0], configFilePath);
+            if (isPortInvalid(currentConfig[0])) {
+                logWarn('Invalid appPort in config, resetting to default.');
+                currentConfig[0].appPort = [...DEFAULT_CONFIG.appPort];
+            }
+            if (!currentConfig[0].profile || !Array.isArray(currentConfig[0].profile)) {
+                currentConfig[0].profile = [];
+            }
             profileColors = getProfileColorArray(currentConfig[0]);
+            // Run `refreshReusableHackFunctions()` inside the `try` block so a syntax-invalid or
+            // corrupted hack function body in the saved config triggers the fallback to `DEFAULT_CONFIG`
+            // instead of aborting startup with an uncaught error.
+            refreshReusableHackFunctions();
             logInfo('Configuration loaded from:', configFilePath);
         } else {
             currentConfig[0] = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
             profileColors = getProfileColorArray(currentConfig[0]);
+            refreshReusableHackFunctions();
             fs.writeFileSync(configFilePath, JSON.stringify(currentConfig[0], null, 2));
             logInfo('Default configuration created at:', configFilePath);
         }
@@ -249,17 +262,15 @@ function loadConfig() {
         dialog.showErrorBox('Configuration Error', `Failed to load configuration: ${error.message}. Using default.`);
         currentConfig[0] = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
         profileColors = getProfileColorArray(currentConfig[0]);
+        // Guard default hack initialization as well so startup stays resilient even if compilation fails.
+        try {
+            refreshReusableHackFunctions();
+        } catch (fallbackError) {
+            logError('Error initializing default reusable hack functions:', fallbackError);
+            reusableHackFunctions = Object.create(null);
+            setEvidenceHack(null);
+        }
     }
-    // Ensure appPort is valid
-    if (isPortInvalid(currentConfig[0])) {
-        logWarn('Invalid appPort in config, resetting to default.');
-        currentConfig[0].appPort = [...DEFAULT_CONFIG.appPort];
-    }
-    if (!currentConfig[0].profile || !Array.isArray(currentConfig[0].profile)) {
-        currentConfig[0].profile = [];
-    }
-    evidenceModeEnabled = getEvidenceMode() === true;
-    refreshReusableHackFunctions();
 }
 
 function instantiateReusableFunction(newConfig) {
@@ -395,19 +406,10 @@ function attachFileOrUrlToWindow(window, fileName) {
 }
 
 function addCommandToClipboard(downloadPath) {
-    if (!downloadPath) return;
-    const platform = os.platform();
-    if (platform === 'darwin') {
-        clipboard.clear();
-        clipboard.writeText(
-            `security delete-certificate -c "${CERT_COMMON_NAME}" ~/Library/Keychains/login.keychain-db 2> /dev/null || true; security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db ${downloadPath}`
-        );
-    } else if (platform === 'win32') {
-        clipboard.clear();
-        clipboard.writeText(
-            `Get-ChildItem Cert: -Recurse | Where-Object {$_.Subject -match "${CERT_COMMON_NAME}"} | Remove-Item 2>$null; certutil.exe -addstore -f "Root" "${downloadPath}"`
-        );
-    }
+    const command = getClipboardCaCommand(downloadPath);
+    if (!command) return;
+    clipboard.clear();
+    clipboard.writeText(command);
 }
 
 function createMainWindow(extraTask) {
@@ -487,26 +489,36 @@ const clearPartialData = async () => {
 app.whenReady().then(() => {
     temporarySession = session.fromPartition(partition, { cache: false });
     createMainWindow(async () => {
-        // Bring up the MCP server as soon as config is loaded; it is independent
-        // of the proxy/CA lifecycle and should stay available for the whole session.
-        await restartMcpServer();
         let preventRestart = false;
+        let showCaExpiryDialog = false;
         try {
             const ca = loadRootCA();
             if (ca.validity.notAfter.getTime() - Date.now() < 30 * ONE_DAY_MS) {
                 preventRestart = true;
-                const options = {
-                    type: 'warning',
-                    title: 'CA is expiring',
-                    message: `Your CA certificate is about to expire or already expired!\n${ASK_TO_RENEW_CA_LONG}`
-                };
-                await dialog.showMessageBox(mainWindow, options);
+                showCaExpiryDialog = true;
             }
         } catch (e) {
             preventRestart = true;
-            mainWindow.webContents.send('proxy-status-update', { error: e.message });
+            if (mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.webContents.send('proxy-status-update', { error: e.message });
+            }
         } finally {
+            // Initialize `startServers` synchronously before any await (MCP startup or modal dialog)
+            // so early UI or MCP `start_profile` requests never hit `startServers is not a function`.
             startServers = getStartServers(errorStateCallback, onRuntimeServerError);
+        }
+
+        // Bring up the MCP server right after `startServers` is ready (and BEFORE showing the
+        // blocking CA expiry modal) so MCP clients stay responsive without waiting for user input.
+        await restartMcpServer();
+
+        if (showCaExpiryDialog && mainWindow && !mainWindow.isDestroyed()) {
+            const options = {
+                type: 'warning',
+                title: 'CA is expiring',
+                message: `Your CA certificate is about to expire or already expired!\n${ASK_TO_RENEW_CA_LONG}`
+            };
+            await dialog.showMessageBox(mainWindow, options);
         }
 
         // Auto-start last active profile
@@ -560,10 +572,24 @@ app.whenReady().then(() => {
         }).catch((e) => logError('Error restarting after resume:', e))
     );
 
+    // Guard against redundant cache wipes and duplicate windows on macOS Dock clicks:
+    //  - Skip immediately when `mainWindow` is already open (previously clicking the Dock icon
+    //    cleared `temporarySession` storage/cache while the window was still in use).
+    //  - `activatingMainWindow` prevents rapid double-activates during `await clearPartialData()`
+    //    from spawning two main windows concurrently.
+    let activatingMainWindow = false;
     app.on('activate', async () => {
-        await clearPartialData();
-        if (!mainWindow || mainWindow?.isDestroyed()) {
-            createMainWindow();
+        if (activatingMainWindow || (mainWindow && !mainWindow.isDestroyed())) {
+            return;
+        }
+        activatingMainWindow = true;
+        try {
+            await clearPartialData();
+            if (!mainWindow || mainWindow.isDestroyed()) {
+                createMainWindow();
+            }
+        } finally {
+            activatingMainWindow = false;
         }
     });
 });
@@ -696,9 +722,11 @@ ipcMain.handle('download-root-ca', async (event) => {
         }
         return { downloadPath };
     } catch (e) {
-        mainWindow.webContents.send('proxy-status-update', {
-            message: e.message
-        });
+        if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('proxy-status-update', {
+                error: e.message
+            });
+        }
         return { error: e.message };
     }
 });
@@ -893,141 +921,24 @@ ipcMain.on('close-window', (event, windowName) => {
     }
 });
 
-const replaceForStringOrArray = (placeHolders, item, decorator) => {
-    if (typeof item === 'string') {
-        return Object.entries(placeHolders || {}).reduce((acc, [placeHolderKey, placeHolderValue]) => {
-            return acc.replaceAll(`{{${placeHolderKey}}}`, decorator ? `{${placeHolderValue}}` : placeHolderValue);
-        }, item);
-    } else if (Array.isArray(item)) {
-        return item.map((subItem) => replaceForStringOrArray(placeHolders, subItem, decorator));
-    }
-    return item;
-};
-
-const replacePlaceholdersForRules =
-    (placeHolders, defaultPort) =>
-    (acc, [ruleKey, ruleValue]) => {
-        let newRuleKey = ruleKey;
-        let newRuleValue = ruleValue;
-        // replace placeholders in rule key and rule value
-        newRuleKey = replaceForStringOrArray(placeHolders, newRuleKey);
-        const hasPort = newRuleKey.startsWith('[') ? newRuleKey.includes(']:') : newRuleKey.includes(':');
-        newRuleKey = hasPort ? newRuleKey : `${newRuleKey}:${defaultPort}`;
-        newRuleValue = Object.entries(newRuleValue || {}).reduce((ruleItemAcc, [key, value]) => {
-            ruleItemAcc[key] = replaceForStringOrArray(placeHolders, value);
-            return ruleItemAcc;
-        }, Object.create(null));
-        newRuleValue.hackRequest = replaceForStringOrArray(placeHolders, newRuleValue.hackRequest) || [];
-        newRuleValue.hackResponse = replaceForStringOrArray(placeHolders, newRuleValue.hackResponse) || [];
-        acc[newRuleKey] = newRuleValue;
-        return acc;
-    };
-
-function prepareProfile(config, profileIndex, toBeDecided, reusableHackFunctions) {
-    let profile = config.profile[profileIndex];
-    if (!profile) {
-        return null;
-    }
-    profile = JSON.parse(JSON.stringify(profile));
-    profile.proxy = profile.proxy || {};
-
-    const globalSubstitute = Object.entries(config.globalSettings?.substitute ?? {}).reduce((acc, cur) => {
-        acc[cur[0]] = replaceForStringOrArray(toBeDecided ?? {}, cur[1]);
-        return acc;
-    }, {});
-    const profileSubstitute = Object.entries(profile.substitute ?? {}).reduce((acc, cur) => {
-        acc[cur[0]] = replaceForStringOrArray(toBeDecided ?? {}, cur[1]);
-        return acc;
-    }, {});
-
-    const placeholders = { ...globalSubstitute, ...profileSubstitute, ...(toBeDecided ?? {}) };
-
-    //copy and filter global profile set
-    const globalProfileSet = (profile.proxy.globalProfile || []).reduce((acc, value) => {
-        const newValue = replaceForStringOrArray(placeholders, value);
-        if (config.globalSettings?.profileSet?.[newValue])
-            acc[newValue] = JSON.parse(JSON.stringify(config.globalSettings.profileSet[newValue]));
-        return acc;
-    }, Object.create(null));
-
-    // replace placeholders in profile
-    profile.name = replaceForStringOrArray(placeholders, profile.name, true);
-    profile.color = profileColors[profileIndex];
-    profile.proxy.proxyUrl = replaceForStringOrArray(placeholders, profile.proxy.proxyUrl);
-    profile.proxy.hostUsingProxy = replaceForStringOrArray(placeholders, profile.proxy.hostUsingProxy);
-    profile.proxy.hostBypassProxy = replaceForStringOrArray(placeholders, profile.proxy.hostBypassProxy);
-    profile.proxy.httpsFixedRule = Object.entries(profile.proxy.httpsFixedRule || {}).reduce(
-        replacePlaceholdersForRules(placeholders, '443'),
-        Object.create(null)
-    );
-    profile.proxy.httpFixedRule = Object.entries(profile.proxy.httpFixedRule || {}).reduce(
-        replacePlaceholdersForRules(placeholders, '80'),
-        Object.create(null)
-    );
-    Object.entries(globalProfileSet).forEach(([ruleName, rule]) => {
-        globalProfileSet[ruleName].httpsFixedRule = Object.entries(globalProfileSet[ruleName].httpsFixedRule || {}).reduce(
-            replacePlaceholdersForRules(placeholders, '443'),
-            Object.create(null)
-        );
-        globalProfileSet[ruleName].httpFixedRule = Object.entries(globalProfileSet[ruleName].httpFixedRule || {}).reduce(
-            replacePlaceholdersForRules(placeholders, '80'),
-            Object.create(null)
-        );
-    });
-
-    // merge global profile set to profile
-    (profile.proxy.globalProfile || [])
-        .filter((g) => globalProfileSet[g])
-        .forEach((globalRuleName) => {
-            const globalRule = globalProfileSet[globalRuleName];
-            [
-                [globalRule.httpFixedRule, profile.proxy.httpFixedRule],
-                [globalRule.httpsFixedRule, profile.proxy.httpsFixedRule]
-            ].forEach(([globalFixedRule, profileFixedRule]) => {
-                Object.entries(globalFixedRule || {}).forEach(([domain, globalFixedPerRule]) => {
-                    const profileFixedPerRule = profileFixedRule[domain];
-                    if (!profileFixedPerRule) {
-                        profileFixedRule[domain] = globalFixedPerRule;
-                    } else {
-                        profileFixedPerRule.hackRequest = [
-                            ...(globalFixedPerRule.hackRequest || []),
-                            ...(profileFixedPerRule.hackRequest || [])
-                        ];
-                        profileFixedPerRule.hackResponse = [
-                            ...(globalFixedPerRule.hackResponse || []),
-                            ...(profileFixedPerRule.hackResponse || [])
-                        ];
-                    }
-                });
-            });
-        });
-
-    // instantiate hack functions
-    [...Object.values(profile.proxy.httpFixedRule), ...Object.values(profile.proxy.httpsFixedRule)].forEach((newRuleValue) => {
-        newRuleValue.rawHackRequest = newRuleValue.hackRequest;
-        newRuleValue.rawHackResponse = newRuleValue.hackResponse;
-        newRuleValue.hackRequest = createHackFunction(reusableHackFunctions, newRuleValue.hackRequest);
-        newRuleValue.hackResponse = createHackFunction(reusableHackFunctions, newRuleValue.hackResponse, (_, arg) => arg);
-    });
-
-    profile.fromGlobal = { ...config.globalSettings?.others };
-    compileProfileRouting(profile);
-    return profile;
-}
-
 async function startProfile(profileIndex, toBeDecided, isRestart, extraMessage) {
     oldIndexAndDecided = [-9, {}];
     logInfo(`Attempting to start profile index: ${profileIndex}`);
     if (profileIndex === -1 || (profileIndex >= 0 && profileIndex < currentConfig[0].profile.length)) {
         let profile;
         try {
-            profile = prepareProfile(currentConfig[0], profileIndex, toBeDecided, reusableHackFunctions);
+            profile = prepareProfile(currentConfig[0], profileIndex, toBeDecided, reusableHackFunctions, profileColors);
             currentPreparedProfile = profile;
             logInfo(JSON.stringify(profile, null, 2));
         } catch (error) {
             logError(`Error preparing profile at index ${profileIndex}:`, error);
             if (mainWindow && !mainWindow.isDestroyed()) {
+                // Include current `activeProfileIndex`/`toBeDecided`/`profileName` so the renderer
+                // keeps its active-profile highlight in sync when preparation fails.
                 mainWindow.webContents.send('proxy-status-update', {
+                    activeProfileIndex,
+                    toBeDecided: decided,
+                    profileName: startedProfileName,
                     error: `Failed to prepare placeholders and functions for profile: ${error.message}`
                 });
             }
@@ -1071,7 +982,13 @@ async function startProfile(profileIndex, toBeDecided, isRestart, extraMessage) 
     } else {
         logError(`Invalid profile index: ${profileIndex}`);
         if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('proxy-status-update', { error: `Invalid profile selected.` });
+            // Preserve current active state fields so the renderer does not clear/desync the active row.
+            mainWindow.webContents.send('proxy-status-update', {
+                activeProfileIndex,
+                toBeDecided: decided,
+                profileName: startedProfileName,
+                error: `Invalid profile selected.`
+            });
         }
         return { success: false, error: 'Invalid profile selected.' };
     }
@@ -2050,39 +1967,41 @@ function stopCloudCli() {
 }
 
 // Auto-fill `globalSettings.ai.guiCommand`/`guiPort` with the built-in defaults the first
-// time AI Desktop is used, so users don't have to configure them manually. Persists the
-// change and, if a proxy profile is currently running, restarts it (via the same
-// `startProfileFresh` path used by the renderer's 'start-proxy-profile' IPC), consistent with
-// how other globalSettings.ai edits are applied.
+// time AI Desktop is used, so users don't have to configure them manually. Runs the entire
+// check -> save -> restart sequence inside `runProxyOp` to avoid racing concurrent config
+// saves or proxy restarts, and preserves an already-configured custom `guiCommand` when only
+// `guiPort` was missing (previously `guiCommand` was unconditionally overwritten with the default).
 async function ensureAiGuiConfigured() {
-    const ai = currentConfig[0]?.globalSettings?.ai;
-    const guiCommand = typeof ai?.guiCommand === 'string' ? ai.guiCommand.trim() : '';
-    const guiPort = Number.isInteger(ai?.guiPort) && ai?.guiPort > 0 ? ai.guiPort : 0;
-    if (guiCommand && guiPort) return; // already configured, nothing to do
+    await runProxyOp(async () => {
+        const ai = currentConfig[0]?.globalSettings?.ai;
+        const guiCommand = typeof ai?.guiCommand === 'string' ? ai.guiCommand.trim() : '';
+        const guiPort = Number.isInteger(ai?.guiPort) && ai?.guiPort > 0 ? ai.guiPort : 0;
+        if (guiCommand && guiPort) return; // already configured, nothing to do
 
-    logInfo('AI Desktop guiCommand is not configured; applying built-in defaults.');
-    const tempConfig = JSON.parse(JSON.stringify(currentConfig[0]));
-    tempConfig.globalSettings = tempConfig.globalSettings || {};
-    tempConfig.globalSettings.ai = {
-        ...tempConfig.globalSettings.ai,
-        guiCommand: AI_GUI_DEFAULT_COMMAND,
-        guiPort: guiPort || AI_GUI_DEFAULT_PORT
-    };
-    currentConfig[0] = saveConfig(tempConfig);
+        logInfo('AI Desktop guiCommand/guiPort is incomplete; applying built-in defaults for missing fields.');
+        const tempConfig = JSON.parse(JSON.stringify(currentConfig[0]));
+        tempConfig.globalSettings = tempConfig.globalSettings || {};
+        tempConfig.globalSettings.ai = {
+            ...tempConfig.globalSettings.ai,
+            guiCommand: guiCommand || AI_GUI_DEFAULT_COMMAND,
+            guiPort: guiPort || AI_GUI_DEFAULT_PORT
+        };
+        currentConfig[0] = saveConfig(tempConfig);
 
-    if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('config-updated', currentConfig[0], profileColors, {
-            activeProfileIndex,
-            toBeDecided: decided,
-            profileName: startedProfileName,
-            message: APPLY_DEFAULT_AI_DESKTOP
-        });
-    }
+        if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('config-updated', currentConfig[0], profileColors, {
+                activeProfileIndex,
+                toBeDecided: decided,
+                profileName: startedProfileName,
+                message: APPLY_DEFAULT_AI_DESKTOP
+            });
+        }
 
-    // Restart any running profile before (re)starting cloudcli, matching the requested flow.
-    await runProxyOp(() =>
-        activeProfileIndex !== -9 ? startProfileFresh(activeProfileIndex, decided, APPLY_DEFAULT_AI_DESKTOP) : undefined
-    );
+        // Restart any running profile before (re)starting cloudcli, matching the requested flow.
+        if (activeProfileIndex !== -9) {
+            await startProfileFresh(activeProfileIndex, decided, APPLY_DEFAULT_AI_DESKTOP);
+        }
+    });
 }
 
 // Ensure cloudcli is running with the current config's command/port (used by the
@@ -2212,12 +2131,6 @@ const createConsoleWindow = () => {
     });
 
     attachFileOrUrlToWindow(consoleWindow, 'console.html');
-    // Send buffered logs when console window is ready
-    consoleWindow.webContents.on('did-finish-load', () => {
-        if (consoleWindow && !consoleWindow.isDestroyed()) {
-            consoleWindow.webContents.send('console-request-all-logs', Array.from(consoleLogBuffer.entries()));
-        }
-    });
 
     consoleWindow.on('closed', () => {
         consoleWindow = null;
@@ -2248,7 +2161,7 @@ ipcMain.handle('save-url-tool-settings', (event, settings) => {
     return { success: true };
 });
 
-// Console settings
+// Console settings & logs
 ipcMain.handle('get-console-settings', () => {
     return getConsoleSettings();
 });
@@ -2256,6 +2169,12 @@ ipcMain.handle('get-console-settings', () => {
 ipcMain.handle('save-console-settings', (event, settings) => {
     saveConsoleSettings(settings);
     return { success: true };
+});
+
+// Pull-based history fetch for Request Console (replaces the old `did-finish-load` push,
+// which could fire before `console-renderer.js` finished awaiting settings and registered its listener).
+ipcMain.handle('get-console-all-logs', () => {
+    return Array.from(consoleLogBuffer.entries());
 });
 
 const eucJpEncoder = createMultibyteEncoder('euc-jp');
@@ -2319,20 +2238,7 @@ ipcMain.handle('encode-url-eucjp', (event, text, options = {}) => {
 
 ipcMain.handle('decode-url-eucjp', (event, text) => {
     try {
-        const bytes = [];
-        for (let i = 0; i < text.length; i++) {
-            const char = text[i];
-            if (char === '%' && i + 2 < text.length) {
-                const hex = text.slice(i + 1, i + 3);
-                if (/^[0-9a-fA-F]{2}$/.test(hex)) {
-                    bytes.push(parseInt(hex, 16));
-                    i += 2;
-                    continue;
-                }
-            }
-            bytes.push(text.charCodeAt(i));
-        }
-        return eucJpDecoder(Uint8Array.from(bytes));
+        return decodeUrlEucJpText(text, eucJpDecoder);
     } catch (e) {
         throw new Error('EUC-JP decoding failed: ' + e.message);
     }

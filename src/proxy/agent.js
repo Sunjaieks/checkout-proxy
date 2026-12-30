@@ -68,10 +68,10 @@ function parseSocksProtocol(protocol) {
  * Promisified DNS lookup helper that honours a custom `lookup` function
  * (matching the signature used by Node's `net.connect` and `tls.connect`).
  */
-function dnsLookupAsync(host, lookupFn) {
+function dnsLookupAsync(host, lookupFn, lookupOptions = {}) {
     const fn = lookupFn || dns.lookup;
     return new Promise((resolve, reject) => {
-        fn(host, {}, (err, address) => {
+        fn(host, lookupOptions, (err, address) => {
             if (err) reject(err);
             else {
                 resolve(typeof address === 'string' ? address : address[0].address);
@@ -122,12 +122,20 @@ async function socksConnect({
     });
 
     // Client-side DNS resolution when required by the protocol variant.
+    // Pure SOCKS4 frames only carry a 4-byte IPv4 address (no hostname or IPv6). If `dns.lookup`
+    // returns an IPv6 address first on a dual-stack host (e.g. `::1` for `localhost`), the `socks`
+    // library sees `net.isIPv4(host) === false` and silently falls back to a SOCKS4a domain frame
+    // (`0.0.0.1` + `"::1\0"`), which strict SOCKS4 proxies reject. Force IPv4 lookup for `type === 4`
+    // and reject literal IPv6 targets up front (use `socks5://` / `socks5h://` for IPv6).
     let host = destHost;
     if (shouldLookup && host && net.isIP(host) === 0) {
-        host = await dnsLookupAsync(host, lookup);
+        host = await dnsLookupAsync(host, lookup, type === 4 ? { family: 4 } : {});
         if (cancelled) {
             throw new Error('SOCKS connection cancelled');
         }
+    }
+    if (type === 4 && net.isIPv6(host)) {
+        throw new Error(`SOCKS4 proxy does not support IPv6 destination: ${host}`);
     }
 
     const proxy = {
@@ -180,13 +188,13 @@ async function socksConnect({
         throw new Error('SOCKS connection cancelled');
     }
 
-    // Mirror the timeout behaviour from socks-proxy-agent:
-    // keep the timeout on the connected socket so idle connections are reaped.
-    if (timeout != null && timeout > 0) {
-        socket.setTimeout(timeout);
-        socket.on('timeout', () => socket.destroy());
-    }
-
+    // Do NOT hard-bind `socket.setTimeout(timeout)` + `socket.on('timeout', () => socket.destroy())`
+    // on this raw SOCKS socket. Legacy `socks-proxy-agent` did that because `agent-base` <= v6 did not
+    // use Node's native `http.Agent` pooling pipeline. Here `CustomMixedAgent` extends `http.Agent` via
+    // `super.createSocket()`, which already reaps idle `freeSockets` and emits `req`'s `'timeout'` on
+    // the top-level socket; destroying the inner `socksSocket` behind an HTTPS `TLSSocket` breaks
+    // keep-alive pooling and bypasses `proxyReq`'s timeout handler. Timeout is armed on the managed
+    // top-level socket in `CustomMixedAgent.createConnection(options)` instead.
     return socket;
 }
 
@@ -297,8 +305,13 @@ export class CustomMixedAgent extends http.Agent {
         };
         req.once('close', onReqClose);
 
+        // `this.connect()` runs before `super.createSocket()` merges `this.options`, so merge
+        // `this.options` and resolve `timeout` explicitly so the async SOCKS handshake itself
+        // honours the configured request/agent timeout.
         const connectOpts = {
+            ...this.options,
             ...options,
+            timeout: req.timeout || options.timeout || this.options.timeout || undefined,
             secureEndpoint: this.isSecureEndpoint(),
             onCancelRegister: (fn) => {
                 cancelInFlight = fn;
@@ -332,11 +345,19 @@ export class CustomMixedAgent extends http.Agent {
             );
     }
 
-    createConnection() {
+    createConnection(options) {
         const socket = this[INTERNAL].currentSocket;
         this[INTERNAL].currentSocket = undefined;
         if (!socket) {
             throw new Error('No socket was returned in the `connect()` function');
+        }
+        // Native `http.Agent.createSocket()` expects `createConnection(options)` (like `net.connect`)
+        // to arm `options.timeout` on the returned top-level socket (`net.Socket` for HTTP,
+        // `tls.TLSSocket` for HTTPS). Unlike stock `agent-base` v7 — which ignores `options` here —
+        // setting it lets Node's built-in `http.Agent` listeners reap idle sockets in `freeSockets`
+        // and surface in-flight timeouts on `proxyReq` identically to native `http.Agent`/`https.Agent`.
+        if (options?.timeout) {
+            socket.setTimeout(options.timeout);
         }
         return socket;
     }
@@ -407,7 +428,6 @@ export class CustomMixedAgent extends http.Agent {
             safeDestroy(tlsSocket, null, '[SocksAgent]', true);
         });
         tlsSocket.once('close', () => safeDestroy(socksSocket, null, '[SocksAgent]', true));
-        socksSocket.once('close', () => safeDestroy(tlsSocket, null, '[SocksAgent]', true));
         return tlsSocket;
     }
 }
@@ -587,14 +607,24 @@ export class CustomHttpsProxyAgent extends HttpsAgent {
                 if (pendingProxySocket) {
                     this._pendingTunnelSockets.delete(pendingProxySocket);
                 }
+                // On non-200 CONNECT responses (e.g. 407/403/502), Node 24's built-in `https.Agent`
+                // (`proxyEnv`) clears `socket.setTimeout(0)` before returning `err`, leaving the
+                // underlying TCP connection open and unmanaged if the proxy keeps it alive. Explicitly
+                // destroy both handles here so failed tunnels never leak sockets/FDs.
+                if (err) {
+                    safeDestroy(tlsOrRawSocket, null, '[CustomHttpsProxyAgent]', true);
+                    safeDestroy(pendingProxySocket, null, '[CustomHttpsProxyAgent]', true);
+                    cb(err);
+                    return;
+                }
                 // Secondary guard: if the tunnel completed right after `req` or `agent` was destroyed,
                 // tear down both the upgraded TLS socket and the raw proxy socket instead of pooling them.
-                if (!err && tlsOrRawSocket && (this._destroyed || req.destroyed)) {
+                if (tlsOrRawSocket && (this._destroyed || req.destroyed)) {
                     safeDestroy(tlsOrRawSocket, null, '[CustomHttpsProxyAgent]', true);
                     safeDestroy(pendingProxySocket, null, '[CustomHttpsProxyAgent]', true);
                     return;
                 }
-                cb(err, tlsOrRawSocket);
+                cb(null, tlsOrRawSocket);
             });
         } finally {
             this._captureNextTunnelSocket = prevCapture;

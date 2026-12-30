@@ -4,6 +4,7 @@
  */
 
 const { enableSystemCa } = require('../systemCa.js');
+const { executeCommand, getClipboardCaCommand } = require('../nodeUtil.js');
 
 const realPlatform = process.platform;
 const setPlatform = (platform) => Object.defineProperty(process, 'platform', { value: platform });
@@ -41,5 +42,30 @@ describe('enableSystemCa', () => {
             Node_Use_System_Ca: '0',
             NODE_USE_SYSTEM_CA: '1'
         });
+    });
+});
+
+describe('getClipboardCaCommand & executeCommand', () => {
+    test('quotes macOS downloadPath containing spaces', () => {
+        const cmd = getClipboardCaCommand('/Users/me/My Certs/rootCA.crt', 'darwin', 'checkoutproxy.com(Mac)');
+        expect(cmd).toContain('"/Users/me/My Certs/rootCA.crt"');
+        expect(cmd).toContain('-c "checkoutproxy.com(Mac)"');
+    });
+
+    test('escapes PowerShell regex metacharacters in CERT_COMMON_NAME on Windows', () => {
+        const cmd = getClipboardCaCommand('C:\\My Certs\\rootCA.crt', 'win32', 'checkoutproxy.com(Win-PC)');
+        expect(cmd).toContain('[regex]::Escape("checkoutproxy.com(Win-PC)")');
+        expect(cmd).toContain('"C:\\My Certs\\rootCA.crt"');
+    });
+
+    test('executeCommand rejects with an Error instance when stderr is non-empty and exit code is 0', async () => {
+        let caught = null;
+        try {
+            await executeCommand('echo "warning on stderr" 1>&2');
+        } catch (err) {
+            caught = err;
+        }
+        expect(caught).toBeInstanceOf(Error);
+        expect(caught.message).toContain('warning on stderr');
     });
 });

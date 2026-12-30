@@ -20,6 +20,38 @@ const NESTED_SCOPE_TYPES = new Set([
     'ClassExpression'
 ]);
 
+/**
+ * Recursively walk a Babel AST subtree (typically an outer arrow function's `BlockStatement`)
+ * and collect every `ReturnStatement` that belongs directly to that function's own scope.
+ *
+ * Traversal descends through control-flow statements (`if`/`else`, `switch`, `try`/`catch`, loops,
+ * blocks) while stopping at nested function or class boundaries (`NESTED_SCOPE_TYPES`), so `return`
+ * statements inside helper functions or inside a returned inner arrow function are NOT collected.
+ *
+ * @param {object | null | undefined} node - Babel AST node to inspect (e.g. `outerArrow.body`).
+ * @param {Array<object>} [returns=[]] - Accumulator array populated with matching `ReturnStatement` AST nodes.
+ * @returns {Array<object>} The collected `ReturnStatement` nodes belonging to the current function scope.
+ *
+ * @example
+ * // Given the `BlockStatement` AST for:
+ * //   (flag) => {
+ * //       const helper = () => { return 123; };   // nested scope -> skipped
+ * //       if (flag) {
+ * //           return (req) => { return req; };    // outer return #1 collected; inner `return req` skipped
+ * //       }
+ * //       return (req) => req;                    // outer return #2 collected
+ * //   }
+ * const outerBody = ast.program.body[0].declarations[0].init.body;
+ * const returns = collectOwnReturnStatements(outerBody);
+ * // returns.length === 2
+ * // returns[0] -> ReturnStatement (argument: ArrowFunctionExpression `(req) => { return req; }`)
+ * // returns[1] -> ReturnStatement (argument: ArrowFunctionExpression `(req) => req`)
+ *
+ * @example
+ * // Non-object input or a nested scope boundary node returns an empty array:
+ * collectOwnReturnStatements(null)                                // => []
+ * collectOwnReturnStatements({ type: 'ArrowFunctionExpression' }) // => []
+ */
 const collectOwnReturnStatements = (node, returns = []) => {
     if (!node || typeof node !== 'object') return returns;
     if (NESTED_SCOPE_TYPES.has(node.type)) return returns;
@@ -47,7 +79,9 @@ const collectOwnReturnStatements = (node, returns = []) => {
 
 const isArrowReturningExpression = (expr, constBindings = null, visited = new Set()) => {
     if (!expr) return false;
-    if (expr.type === 'ArrowFunctionExpression') return true;
+    // Reject inner `async` arrow functions too (e.g. `() => async (req) => req`): `runHackChain` is
+    // synchronous, so returning a `Promise` would corrupt `hackedOptions` / `hackedResponse`.
+    if (expr.type === 'ArrowFunctionExpression') return !expr.async;
     if (expr.type === 'ParenthesizedExpression') {
         return isArrowReturningExpression(expr.expression, constBindings, visited);
     }
@@ -178,6 +212,39 @@ const extractLeadingComment = (node, sourceCode) => {
     return '';
 };
 
+/**
+ * Serialize a Babel AST expression node (a hack function's `ArrowFunctionExpression`, i.e. `decl.init`)
+ * into the compact `body` string stored in `config.reusableHackFunctions.functions[].body`.
+ *
+ * Behavior:
+ * - Shallow-clones `expressionNode` with `leadingComments: null` and `trailingComments: null` so
+ *   outer doc comments (already captured separately as `description`) are not duplicated into `body`.
+ * - Preserves comments nested *inside* the function body (`GENERATE_OPTIONS.comments: true`).
+ * - Wraps the node in a synthetic `ExpressionStatement` and runs `@babel/generator` with
+ *   `minified: true` and single-quoted minimal string escaping (`GENERATE_OPTIONS`), producing a
+ *   compact expression statement ending with `;` ready for `createReusableFunction`.
+ *
+ * @param {object} expressionNode - Babel AST expression node (typically `VariableDeclarator.init`,
+ *   an `ArrowFunctionExpression`).
+ * @returns {string} Minified JS expression statement string (with trailing `;`), keeping inner comments.
+ *
+ * @example
+ * // Input AST (`decl.init`) parsed from:
+ * //   const setPath = (p) => (req) => ({ ...req, path: "/v2" + p });
+ * generateMinifiedExpression(decl.init)
+ * // => "p=>req=>({...req,path:'/v2'+p});"
+ *
+ * @example
+ * // Input AST (`decl.init`) parsed from a multi-line function with outer & inner comments:
+ * //   // top comment (stored separately in `description`)
+ * //   const addHdr = (k, v) => (req) => {
+ * //       // keep header
+ * //       req.headers[k] = v;
+ * //       return req;
+ * //   }; // trailing comment
+ * generateMinifiedExpression(decl.init)
+ * // => "(k,v)=>req=>{// keep header\nreq.headers[k]=v;return req};"
+ */
 const generateMinifiedExpression = (expressionNode) => {
     const exprNode = {
         ...expressionNode,

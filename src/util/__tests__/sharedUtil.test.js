@@ -13,6 +13,9 @@ const {
     checkGlobalSettings,
     checkConfig,
     checkProfile,
+    checkWildcardForFixedRule,
+    decodeUrlEucJpText,
+    buildCurlCommandFromEntry,
     profileMoveTarget,
     movedIndex,
     resolveProfileIndex
@@ -378,5 +381,121 @@ describe('createHackFunction: options.useBody', () => {
         expect(getReusableHackFunctions(null)).toEqual({});
         expect(getReusableHackFunctions({})).toEqual({});
         expect(getReusableHackFunctions({ legacyKey: ['', 'a=>b=>b'] })).toEqual({});
+    });
+});
+
+describe('checkWildcardForFixedRule (fixed-rule wildcards and port constraints)', () => {
+    test.each([
+        'example.com',
+        '*.example.com',
+        'api.*',
+        '*internal*',
+        '*',
+        'example.com:443',
+        '*.example.com:8443',
+        'api.*:8080',
+        'api.*:{{port}}',
+        '*.example.com:{{proxyPort}}',
+        'example.com:{{port}}',
+        '[::1]',
+        '[::1]:8080',
+        '[::1]:{{port}}'
+    ])('accepts valid fixed rule key %p', (key) => {
+        expect(() => checkWildcardForFixedRule({ httpsFixedRule: { [key]: {} } }, 'p')).not.toThrow();
+    });
+
+    test.each([
+        ['port wildcard on exact host', 'example.com:*', /cannot use wildcards/i],
+        ['port wildcard on wildcard host', 'api.*:*', /cannot use wildcards/i],
+        ['port wildcard on IPv6 host', '[::1]:*', /cannot use wildcards/i],
+        ['partial port wildcard', 'example.com:80*', /cannot use wildcards/i],
+        ['empty port after colon', 'example.com:', /Invalid port/],
+        ['zero port', 'example.com:0', /Invalid port/],
+        ['out-of-range port', 'example.com:65536', /Invalid port/],
+        ['non-numeric port', 'example.com:abc', /Invalid port/],
+        ['mid-domain wildcard', 'a.*.com', /Wildcards must be placed at the start or end/],
+        ['mid-domain wildcard with port', 'a.*.com:8080', /Wildcards must be placed at the start or end/],
+        ['malformed IPv6 bracket', '[::1', /Invalid IPv6/]
+    ])('rejects %s (%p)', (_label, key, errorPattern) => {
+        expect(() => checkWildcardForFixedRule({ httpFixedRule: { [key]: {} } }, 'p')).toThrow(errorPattern);
+    });
+
+    test('rejects unreplaced port placeholders when allowPortPlaceholder is false', () => {
+        expect(() =>
+            checkWildcardForFixedRule({ httpsFixedRule: { 'api.*:{{port}}': {} } }, 'p', { allowPortPlaceholder: false })
+        ).toThrow(/Invalid port/);
+    });
+});
+
+describe('decodeUrlEucJpText', () => {
+    const { createMultibyteDecoder } = require('@exodus/bytes/multi-byte.js');
+    const eucJpDecoder = createMultibyteDecoder('euc-jp', true);
+
+    test('decodes EUC-JP percent-encoded runs without corrupting literal Japanese/Chinese characters', () => {
+        expect(decodeUrlEucJpText('%A5%C6%A5%B9%A5%C8', eucJpDecoder)).toBe('テスト');
+        expect(decodeUrlEucJpText('title=テスト&cn=中文&q=%A5%C6%A5%B9%A5%C8', eucJpDecoder)).toBe(
+            'title=テスト&cn=中文&q=テスト'
+        );
+        expect(decodeUrlEucJpText('100%25%20ok%ZZ%', eucJpDecoder)).toBe('100% ok%ZZ%');
+    });
+});
+
+describe('buildCurlCommandFromEntry', () => {
+    test('brackets IPv6 hosts, respects explicit http/1.1 on port 443, strips Content-Encoding, and strips Body modification ignored banner', () => {
+        const ipv6Cmd = buildCurlCommandFromEntry(
+            {
+                method: 'POST',
+                host: '::1',
+                port: 8080,
+                path: '/api',
+                protocol: 'http/1.1',
+                reqHeaders: {
+                    'Content-Type': 'application/json',
+                    'Content-Encoding': 'gzip',
+                    'Accept-Encoding': 'gzip, br',
+                    'Content-Length': '12'
+                }
+            },
+            '{"ok":true}'
+        );
+        expect(ipv6Cmd).toContain("'http://[::1]:8080/api'");
+        expect(ipv6Cmd).not.toMatch(/Content-Encoding/i);
+        expect(ipv6Cmd).not.toMatch(/Accept-Encoding/i);
+        expect(ipv6Cmd).not.toMatch(/Content-Length/i);
+        expect(ipv6Cmd).toContain(`--data-raw '{"ok":true}'`);
+
+        const http443Cmd = buildCurlCommandFromEntry(
+            {
+                method: 'GET',
+                host: 'example.com',
+                port: 443,
+                path: '/plain',
+                protocol: 'http/1.1',
+                reqHeaders: {}
+            },
+            ''
+        );
+        expect(http443Cmd).toContain("'http://example.com:443/plain'");
+        expect(http443Cmd).not.toContain('--data-raw');
+
+        const httpsDefaultCmd = buildCurlCommandFromEntry(
+            {
+                method: 'POST',
+                host: 'example.com',
+                port: 443,
+                path: '/secure',
+                protocol: '',
+                reqHeaders: {}
+            },
+            '[Checkout-Proxy]Body modification ignored: raw body is over 8mb. The original body was forwarded untouched, shown below:\n\n{"a":1}'
+        );
+        expect(httpsDefaultCmd).toContain("'https://example.com/secure'");
+        expect(httpsDefaultCmd).toContain(`--data-raw '{"a":1}'`);
+
+        const passthroughCmd = buildCurlCommandFromEntry(
+            { method: 'POST', host: 'example.com', port: 80, path: '/bin', protocol: 'http/1.1', reqHeaders: {} },
+            '[Checkout-Proxy]Unsupported content-type(image/png)...'
+        );
+        expect(passthroughCmd).toContain(`--data-raw '[Checkout-Proxy]Unsupported content-type(image/png)...'`);
     });
 });

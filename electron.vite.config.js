@@ -7,7 +7,8 @@ export default defineConfig(({ command, mode }) => {
     const isProduction = mode === 'production' || command === 'build';
     return {
         esbuild: {
-            drop: isProduction ? [] : ['console', 'debugger']
+            // Strip `console`/`debugger` only in production builds (keep them during dev).
+            drop: isProduction ? ['console', 'debugger'] : []
         },
         main: {
             build: {
