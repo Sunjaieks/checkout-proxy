@@ -103,10 +103,15 @@ export const createMcpServer = ({
                 'change affecting only one profile goes in the profile; something shared by several profiles (a ' +
                 'named rule set in profileSet, a substitute value, an app-wide toggle in others) goes in ' +
                 'globalSettings. manage_profile can never change globalSettings.ai (the MCP server and AI Desktop ' +
-                'settings), reusableHackFunctions, appPort or configVersion; the user must edit those in the app. ' +
+                'settings), reusableHackFunctions, appPort or configVersion. Hack functions in ' +
+                'reusableHackFunctions are written only with manage_hack_function, whose "changes" array ' +
+                'adds/edits/removes one or more NAMED functions in one save — it can never replace the section as ' +
+                'a whole; ' +
+                'globalSettings.ai, appPort and configVersion stay out of reach and the user must edit those in the ' +
+                'app. ' +
                 'Each globalSettings section you send replaces the stored one in full, so include its existing ' +
                 'content alongside your change. Before every manage_profile call you ' +
-                'must call get_usage_guide and get_configuration; you must also call list_hack_functions whenever ' +
+                'must call get_usage_guide and get_configuration; you must also call get_hack_function_guide whenever ' +
                 'hacks are involved — the profile you are changing already has hackRequest/hackResponse, or the one ' +
                 'you are writing will. Never rely on remembered field meanings or function signatures. A hack ' +
                 'function reported with "doNotUse": true has no usage comment and must not be used or suggested. ' +
@@ -117,7 +122,12 @@ export const createMcpServer = ({
                 'profile JSON when editing, the full new profile JSON when adding, the profile being deleted when ' +
                 'removing, a diff of each section when changing globalSettings, both halves when the call does both ' +
                 '— and wait for their explicit approval. A globalSettings change can alter the routing of every ' +
-                'profile that references the changed section, so name the affected profiles when you ask.'
+                'profile that references the changed section, so name the affected profiles when you ask. The same ' +
+                'rule binds manage_hack_function: call get_hack_function_guide and get_configuration first, prefer ' +
+                'existing functions, then for every function in the call show the full new source (plus a diff ' +
+                'when editing) or the function being removed, list every rule that calls it, and wait for explicit ' +
+                'approval — editing or removing a ' +
+                'function changes every rule that calls it, and there is no undo.'
     };
     const log = (...a) => typeof logger.info === 'function' && logger.info(...a);
     const logErr = (...a) => typeof logger.error === 'function' && logger.error(...a);
@@ -226,20 +236,12 @@ export const createMcpServer = ({
             try {
                 parsed = JSON.parse(raw);
             } catch (e) {
-                return sendJson(
-                    res,
-                    400,
-                    makeError(null, RPC_ERROR.PARSE_ERROR, 'Parse error: body is not valid JSON.')
-                );
+                return sendJson(res, 400, makeError(null, RPC_ERROR.PARSE_ERROR, 'Parse error: body is not valid JSON.'));
             }
             try {
                 if (Array.isArray(parsed)) {
                     if (parsed.length === 0) {
-                        return sendJson(
-                            res,
-                            400,
-                            makeError(null, RPC_ERROR.INVALID_REQUEST, 'Invalid Request: empty batch.')
-                        );
+                        return sendJson(res, 400, makeError(null, RPC_ERROR.INVALID_REQUEST, 'Invalid Request: empty batch.'));
                     }
                     const responses = [];
                     for (const m of parsed) {
@@ -255,10 +257,7 @@ export const createMcpServer = ({
                 return sendJson(res, 200, response);
             } catch (e) {
                 logErr('MCP request handling error:', e && e.message);
-                const id =
-                    parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.id != null
-                        ? parsed.id
-                        : null;
+                const id = parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.id != null ? parsed.id : null;
                 return sendJson(res, 200, makeError(id, RPC_ERROR.INTERNAL_ERROR, 'Internal error.'));
             }
         });
@@ -279,22 +278,14 @@ export const createMcpServer = ({
 
         const onEndpoint = pathname === endpointPath || pathname === `${endpointPath}/`;
         if (!onEndpoint) {
-            return sendJson(
-                res,
-                404,
-                makeError(null, RPC_ERROR.INVALID_REQUEST, `Not found. MCP endpoint is ${endpointPath}.`)
-            );
+            return sendJson(res, 404, makeError(null, RPC_ERROR.INVALID_REQUEST, `Not found. MCP endpoint is ${endpointPath}.`));
         }
 
         // Validate the MCP protocol version header only when present.
         const pvHeader = req.headers['mcp-protocol-version'];
         const pv = Array.isArray(pvHeader) ? pvHeader[0] : pvHeader;
         if (pv && !SUPPORTED_PROTOCOL_VERSIONS.includes(pv)) {
-            return sendJson(
-                res,
-                400,
-                makeError(null, RPC_ERROR.INVALID_REQUEST, `Unsupported MCP-Protocol-Version: ${pv}.`)
-            );
+            return sendJson(res, 400, makeError(null, RPC_ERROR.INVALID_REQUEST, `Unsupported MCP-Protocol-Version: ${pv}.`));
         }
 
         if (req.method === 'POST') {
@@ -302,11 +293,7 @@ export const createMcpServer = ({
         }
         // Stateless: no SSE stream (GET) and no session termination (DELETE).
         res.writeHead(405, { Allow: 'POST', 'Content-Type': 'application/json' });
-        res.end(
-            JSON.stringify(
-                makeError(null, RPC_ERROR.INVALID_REQUEST, 'Method Not Allowed. Use HTTP POST for JSON-RPC.')
-            )
-        );
+        res.end(JSON.stringify(makeError(null, RPC_ERROR.INVALID_REQUEST, 'Method Not Allowed. Use HTTP POST for JSON-RPC.')));
     };
 
     const start = () =>

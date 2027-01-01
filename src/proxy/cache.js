@@ -19,13 +19,18 @@ export class LRUCache {
     get(key, refreshTtl = false) {
         const value = this.cache.get(key);
         if (value) {
-            if (this.ttl > 0 && new Date() - value[1] > this.ttl) {
+            const needNow = this.ttl > 0 || refreshTtl;
+            const now = needNow ? Date.now() : 0;
+            if (this.ttl > 0 && now - value[1] > this.ttl) {
                 this.cache.delete(key);
                 this.cleanup?.(value[0]);
                 return null;
             }
+            if (refreshTtl) {
+                value[1] = now;
+            }
             this.cache.delete(key);
-            this.cache.set(key, refreshTtl ? [value[0], new Date()] : value);
+            this.cache.set(key, value);
             return value[0];
         }
         return null;
@@ -42,7 +47,7 @@ export class LRUCache {
             this.cache.delete(oldestKey);
             this.cleanup?.(old[0]);
         }
-        this.cache.set(key, [value, new Date()]);
+        this.cache.set(key, [value, Date.now()]);
         return value;
     }
 

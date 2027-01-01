@@ -11,12 +11,53 @@ let jsonTable = null;
 let findBar = null;
 
 async function init() {
-    // Load saved settings
+    let logsReady = false;
+    const pendingLiveLogs = [];
+
+    const handleLiveLog = (logEntry) => {
+        if (!jsonTable || !logEntry) return;
+        const entryId = logEntry.__ID__;
+        if (!entryId) return;
+
+        if (jsonTable.hasEntry(entryId)) {
+            jsonTable.updateDataById(entryId, logEntry);
+            return;
+        }
+        if (!logEntry.timestamp) return;
+        jsonTable.appendData(logEntry);
+    };
+
+    // Register the live log listener synchronously BEFORE any `await` so real-time entries or
+    // status updates arriving while settings/history load are queued in `pendingLiveLogs` instead
+    // of being dropped.
+    window.electronAPI?.onConsoleRequestLog?.((logEntry) => {
+        if (!logsReady) {
+            pendingLiveLogs.push(logEntry);
+            return;
+        }
+        handleLiveLog(logEntry);
+    });
+
+    // Pull saved settings and buffered history logs via `invoke` instead of relying on a one-shot
+    // main-process `did-finish-load` push. Because Electron does not wait for async `init()` before
+    // firing `did-finish-load` and does not buffer unsubscribed IPC pushes, an earlier `await
+    // getConsoleSettings()` could lose the race against `did-finish-load` — dropping all history
+    // logs and leaving Auto-scroll permanently disabled (`pointer-events: none`).
     let initialSettings = {};
-    try {
-        initialSettings = (await window.electronAPI?.getConsoleSettings?.()) || {};
-    } catch (e) {
-        console.error('Failed to load console settings:', e);
+    let initialLogs = [];
+    const [settingsRes, logsRes] = await Promise.allSettled([
+        window.electronAPI?.getConsoleSettings?.(),
+        window.electronAPI?.getConsoleAllLogs?.()
+    ]);
+    if (settingsRes.status === 'fulfilled') {
+        initialSettings = settingsRes.value || {};
+    } else {
+        console.error('Failed to load console settings:', settingsRes.reason);
+    }
+    if (logsRes.status === 'fulfilled') {
+        initialLogs = Array.isArray(logsRes.value) ? logsRes.value : [];
+    } else {
+        console.error('Failed to load console logs:', logsRes.reason);
     }
 
     // Default column order and widths
@@ -54,26 +95,20 @@ async function init() {
     });
 
     jsonTable.disableAutoScroll();
-
-    window.electronAPI?.onConsoleRequestLog((logEntry) => {
-        if (!jsonTable || !logEntry) return;
-        const entryId = logEntry.__ID__;
-        if (!entryId) return;
-
-        if (jsonTable.hasEntry(entryId)) {
-            jsonTable.updateDataById(entryId, logEntry);
-            return;
+    // Replay buffered history first, then drain queued live updates; `finally` guarantees
+    // `enableAutoScroll()` always restores the toggle even if history rendering throws.
+    try {
+        if (initialLogs.length) {
+            jsonTable.prependData(new Map(initialLogs));
         }
-        if (!logEntry.timestamp) return;
-        jsonTable.appendData(logEntry);
-    });
-
-    window.electronAPI?.onConsoleRequestAllLogs((logs) => {
-        if (logs?.length && jsonTable) {
-            jsonTable.prependData(new Map(logs));
+        logsReady = true;
+        while (pendingLiveLogs.length > 0) {
+            handleLiveLog(pendingLiveLogs.shift());
         }
+    } finally {
+        logsReady = true;
         jsonTable.enableAutoScroll();
-    });
+    }
 
     findBar = new FindBarComponent({
         searchRoot: container,

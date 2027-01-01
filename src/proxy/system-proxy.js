@@ -1,4 +1,29 @@
-import { createOsFunction, executeCommand, logError } from '../util/nodeUtil.js';
+import net from 'node:net';
+import { createOsFunction, executeCommand, formatUrl, logError, logWarn } from '../util/nodeUtil.js';
+
+/**
+ * Resolve a configured server `listenOn` bind address into a connectable proxy host for OS proxy settings.
+ * Unspecified/wildcard bind addresses (`0.0.0.0`, `::`, `0:0:0:0:0:0:0:0`, `::ffff:0.0.0.0`, etc.) and
+ * empty values fall back to `127.0.0.1`; specific interface addresses or hostnames are preserved.
+ */
+export const resolveSystemProxyHost = (listenOn) => {
+    const host = typeof listenOn === 'string' ? listenOn.trim().replace(/^\[|\]$/g, '') : '';
+    if (!host) return '127.0.0.1';
+    if (net.isIPv4(host)) {
+        return host.split('.').every((octet) => Number(octet) === 0) ? '127.0.0.1' : host;
+    }
+    if (net.isIPv6(host)) {
+        try {
+            const canonical = new URL(`http://[${host}]`).hostname;
+            if (canonical === '[::]' || canonical === '[::ffff:0:0]') {
+                return '127.0.0.1';
+            }
+        } catch (e) {
+            logWarn(`Failed to canonicalize IPv6 listenOn address "${host}", returning as-is:`, e);
+        }
+    }
+    return host;
+};
 
 const getWindowsProxyStatus = async () => {
     const regPath = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
@@ -15,9 +40,7 @@ const getMacProxyStatus = async () => {
     const services = ['Ethernet', 'Wi-Fi'];
     for (const service of services) {
         const httpProxy = await executeCommand(`networksetup -getwebproxy "${service}"`).catch((e) => logError(e));
-        const httpsProxy = await executeCommand(`networksetup -getsecurewebproxy "${service}"`).catch((e) =>
-            logError(e)
-        );
+        const httpsProxy = await executeCommand(`networksetup -getsecurewebproxy "${service}"`).catch((e) => logError(e));
         const httpEnabled = /Enabled: Yes/.test(httpProxy);
         const httpsEnabled = /Enabled: Yes/.test(httpsProxy);
         // const httpServer = httpProxy.match(/Server: (.*)\n/)?.[1] === PROXY_SERVER;
@@ -30,10 +53,11 @@ const getMacProxyStatus = async () => {
 };
 
 const enableWindowsProxy = async (proxyHost, proxyPort) => {
+    const host = resolveSystemProxyHost(proxyHost);
     try {
         const regPath = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
         // http and https proxy for windows are same
-        await executeCommand(`reg add "${regPath}" /v ProxyServer /t REG_SZ /d "http://${proxyHost}:${proxyPort}" /f`);
+        await executeCommand(`reg add "${regPath}" /v ProxyServer /t REG_SZ /d "http://${formatUrl(`${host}:${proxyPort}`)}" /f`);
         await executeCommand(`reg add "${regPath}" /v ProxyEnable /t REG_DWORD /d 1 /f`);
     } catch (e) {
         logError(e);
@@ -42,12 +66,13 @@ const enableWindowsProxy = async (proxyHost, proxyPort) => {
 };
 
 const enableMacProxy = async (proxyHost, proxyPort) => {
+    const host = resolveSystemProxyHost(proxyHost);
     const services = ['Wi-Fi', 'Ethernet'];
     let errorServiceCount = 0;
     for (const service of services) {
         try {
-            await executeCommand(`networksetup -setwebproxy "${service}" ${proxyHost} ${proxyPort}`);
-            await executeCommand(`networksetup -setsecurewebproxy "${service}" ${proxyHost} ${proxyPort}`);
+            await executeCommand(`networksetup -setwebproxy "${service}" ${host} ${proxyPort}`);
+            await executeCommand(`networksetup -setsecurewebproxy "${service}" ${host} ${proxyPort}`);
         } catch (e) {
             logError(e);
             errorServiceCount++;
@@ -75,8 +100,12 @@ const disableMacProxy = async () => {
         try {
             // Clear server/port then disable state in one shell invocation.
             // -setwebproxy implicitly enables the proxy, so -setwebproxystate off must follow.
-            await executeCommand(`networksetup -setwebproxy "${service}" "" 0 && networksetup -setwebproxystate "${service}" off`);
-            await executeCommand(`networksetup -setsecurewebproxy "${service}" "" 0 && networksetup -setsecurewebproxystate "${service}" off`);
+            await executeCommand(
+                `networksetup -setwebproxy "${service}" "" 0 && networksetup -setwebproxystate "${service}" off`
+            );
+            await executeCommand(
+                `networksetup -setsecurewebproxy "${service}" "" 0 && networksetup -setsecurewebproxystate "${service}" off`
+            );
         } catch (e) {
             logError(e);
             errorServiceCount++;

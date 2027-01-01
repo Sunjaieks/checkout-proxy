@@ -1,0 +1,28 @@
+{
+    "mcpServers": {
+        "mcp-atlassian": {
+            "command": "uvx",
+            "args": ["mcp-atlassian"],
+            "env": {
+                "CONFLUENCE_URL": "",
+                "CONFLUENCE_PERSONAL_TOKEN": "",
+                "JIRA_URL": "",
+                "JIRA_USERNAME": "",
+                "JIRA_PERSONAL_TOKEN": ""
+            }
+        },
+        "chrome-devtools-mcp": {
+            "command": "npx",
+            "args": ["-y", "chrome-devtools-mcp@latest"]
+        },
+        "github-mcp": {
+            "type": "http",
+            "url": "https://api.githubcopilot.com/mcp/",
+            "headers": { "Authorization": "" }
+        },
+        "checkout-proxy-mcp": {
+            "type": "http",
+            "url": "http://127.0.0.1:18888/mcp"
+        }
+    }
+}

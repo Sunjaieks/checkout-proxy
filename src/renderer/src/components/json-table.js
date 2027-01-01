@@ -1,10 +1,10 @@
-import { CONSOLE_ROW_SIZE, USE_NO_AGENT } from '../../../constant/constant';
+import { CONSOLE_ROW_SIZE } from '../../../constant/constant';
 import { parseFilterInfo, matchesFilter as evaluateFilter } from './filter-parser.js';
 import ace from 'ace-builds/src-min-noconflict/ace';
 import 'ace-builds/src-min-noconflict/ext-searchbox';
 import 'ace-builds/src-min-noconflict/mode-json';
 import 'ace-builds/src-min-noconflict/theme-xcode';
-import { stripHopByHopHeaders } from '../../../util/sharedUtil';
+import { buildCurlCommandFromEntry } from '../../../util/sharedUtil';
 
 ace.config.set('loadWorkerFromBlob', false);
 
@@ -525,6 +525,14 @@ export class JsonTableComponent {
 
     openEntryModal(item) {
         if (!this.entryModal) return;
+        // Remove any previous capture-phase Escape listener on re-entry so repeated opens cannot leak listeners.
+        if (this.entryModalKeydown) {
+            document.removeEventListener('keydown', this.entryModalKeydown, true);
+            this.entryModalKeydown = null;
+        }
+        // Monotonic token to discard stale async `getEntryBody` / `decodeUrlEucJp` responses if the
+        // user closes the modal or double-clicks another row before the IPC call finishes.
+        const modalSeq = (this._modalOpenSeq = (this._modalOpenSeq || 0) + 1);
         this._currentModalItem = item;
 
         // Reset Copy as cURL button state
@@ -650,9 +658,11 @@ export class JsonTableComponent {
         const resHasJson = this.hasJsonContentType(item?.resHeaders);
         if (entryId) {
             setTimeout(() => {
+                if (this._modalOpenSeq !== modalSeq || !this.isEntryModalOpen()) return;
                 window.electronAPI
                     .getEntryBody(entryId)
                     .then((bodies) => {
+                        if (this._modalOpenSeq !== modalSeq || !this.isEntryModalOpen()) return;
                         this.bodyEditorState.req.rawBody = bodies.reqBody;
                         this.bodyEditorState.res.rawBody = bodies.resBody;
 
@@ -674,11 +684,20 @@ export class JsonTableComponent {
                             this.resFormatCheckbox.checked = true;
                         }
 
-                        // Display bodies
-                        this.updateBodyEditorContent('req');
-                        this.updateBodyEditorContent('res');
+                        // Display bodies (honour any decode mode already selected while loading)
+                        if (this.bodyEditorState.req.decodeMode !== 'raw') {
+                            this.updateBodyEditor('req');
+                        } else {
+                            this.updateBodyEditorContent('req');
+                        }
+                        if (this.bodyEditorState.res.decodeMode !== 'raw') {
+                            this.updateBodyEditor('res');
+                        } else {
+                            this.updateBodyEditorContent('res');
+                        }
                     })
                     .catch((err) => {
+                        if (this._modalOpenSeq !== modalSeq || !this.isEntryModalOpen()) return;
                         console.error('[Checkout-Proxy]Failed to fetch body data:', err);
                         this.reqBodyEditor.setValue('[Checkout-Proxy]Error loading body...', -1);
                         this.reqBodyEditor.clearSelection();
@@ -700,11 +719,9 @@ export class JsonTableComponent {
             event.stopPropagation();
 
             // Get all editors
-            const editors = [
-                { editor: this.entryEditor },
-                { editor: this.reqBodyEditor },
-                { editor: this.resBodyEditor }
-            ].filter((e) => e.editor?.container);
+            const editors = [{ editor: this.entryEditor }, { editor: this.reqBodyEditor }, { editor: this.resBodyEditor }].filter(
+                (e) => e.editor?.container
+            );
 
             const activeElement = document.activeElement;
             const hideSearchBox = [];
@@ -733,11 +750,7 @@ export class JsonTableComponent {
         let headerObj = headers;
         if (typeof headerObj !== 'object') return false;
         for (const [key, value] of Object.entries(headerObj)) {
-            if (
-                key.toLowerCase() === 'content-type' &&
-                typeof value === 'string' &&
-                value.toLowerCase().includes('json')
-            ) {
+            if (key.toLowerCase() === 'content-type' && typeof value === 'string' && value.toLowerCase().includes('json')) {
                 return true;
             }
         }
@@ -771,6 +784,12 @@ export class JsonTableComponent {
         const state = this.bodyEditorState[target];
         if (typeof state.rawBody === 'undefined' || state.rawBody === null) return;
 
+        // Capture both `modalSeq` (modal open/close generation) and per-panel `renderSeq` (decode
+        // mode selection generation) so a slow async `decodeUrlEucJp` IPC cannot overwrite a newer
+        // decode selection or a different row's modal.
+        const modalSeq = this._modalOpenSeq;
+        const renderSeq = (state.renderSeq = (state.renderSeq || 0) + 1);
+
         // Apply decode mode
         const decodeMode = state.decodeMode;
 
@@ -785,11 +804,14 @@ export class JsonTableComponent {
             }
         } else if (decodeMode === 'url-eucjp' && window.electronAPI?.decodeUrlEucJp) {
             // EUC-JP URL decode using existing IPC handler
+            let decoded;
             try {
-                state.decodedBody = await window.electronAPI.decodeUrlEucJp(state.rawBody);
+                decoded = await window.electronAPI.decodeUrlEucJp(state.rawBody);
             } catch (e) {
-                state.decodedBody = `[Checkout-Proxy]EUC-JP decode error: ${e.message}]\n\n${state.rawBody}`;
+                decoded = `[Checkout-Proxy]EUC-JP decode error: ${e.message}\n\n${state.rawBody}`;
             }
+            if (this._modalOpenSeq !== modalSeq || state.renderSeq !== renderSeq || !this.isEntryModalOpen()) return;
+            state.decodedBody = decoded;
         } else if (decodeMode === 'unicode') {
             // Unicode escape decode: \uXXXX → actual characters
             try {
@@ -838,55 +860,14 @@ export class JsonTableComponent {
     }
 
     buildCurlCommand(item, reqBody) {
-        const method = (item.method || 'GET').toUpperCase();
-        const host = item.host || '';
-        const port = item.port != null ? String(item.port) : '';
-        const path = item.path || '/';
-        const protocol = item.protocol || '';
-        const proxyUrl = USE_NO_AGENT.includes(item.proxyUrl) ? null : item.proxyUrl;
-        const reqHeaders = { ...item.reqHeaders };
-
-        // Determine URL scheme from protocol label or port
-        const isHttps = /https/i.test(protocol) || port === '443';
-        const scheme = isHttps ? 'https' : 'http';
-        const defaultPort = isHttps ? '443' : '80';
-        const portStr = port && port !== defaultPort ? `:${port}` : '';
-        const url = `${scheme}://${host}${portStr}${path}`;
-
-        // Shell-safe single-quote escape: replace ' with '\''
-        const sq = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
-
-        const parts = ['curl'];
-
-        parts.push('-i --insecure --compressed');
-
-        if (method !== 'GET') {
-            parts.push(`-X ${method}`);
-        }
-
-        parts.push(sq(url));
-        stripHopByHopHeaders(reqHeaders);
-        // Request headers (skip HTTP/2 pseudo-headers and host, already in URL)
-        for (const [key, value] of Object.entries(reqHeaders)) {
-            if (key.startsWith(':') || ['accept-encoding', 'content-length'].includes(key.toLowerCase())) continue;
-            parts.push(`-H ${sq(`${key}: ${value}`)}`);
-        }
-
-        // Request body
-        if (reqBody && reqBody.length > 0) {
-            parts.push(`--data-raw ${sq(reqBody)}`);
-        }
-
-        // Upstream proxy
-        if (proxyUrl) {
-            parts.push(`--proxy ${sq(proxyUrl)}`);
-        }
-
-        return parts.join(' \\\n  ');
+        return buildCurlCommandFromEntry(item, reqBody);
     }
 
     closeEntryModal() {
         if (!this.entryModal) return;
+        // Bump `_modalOpenSeq` to invalidate any in-flight `getEntryBody` / `decodeUrlEucJp` callbacks.
+        this._modalOpenSeq = (this._modalOpenSeq || 0) + 1;
+        this._currentModalItem = null;
         [this.entryEditor, this.reqBodyEditor, this.resBodyEditor].forEach((editor) => editor?.searchBox?.hide());
         this.entryModal.classList.remove('visible');
         if (this.entryModalKeydown) {
@@ -1253,10 +1234,7 @@ export class JsonTableComponent {
         const visibleOrderedColumns = this.settings.columnOrder.filter(
             (c) => this.settings.visibleColumns.includes(c) && this.allKeys.has(c) && !this.isInternalKey(c)
         );
-        if (
-            !visibleOrderedColumns.includes(this.options.fixedFirstColumn) &&
-            this.allKeys.has(this.options.fixedFirstColumn)
-        ) {
+        if (!visibleOrderedColumns.includes(this.options.fixedFirstColumn) && this.allKeys.has(this.options.fixedFirstColumn)) {
             visibleOrderedColumns.unshift(this.options.fixedFirstColumn);
         }
 
@@ -1382,8 +1360,7 @@ export class JsonTableComponent {
         const visibleColumns = this.settings.columnOrder.filter(
             (c) => this.settings.visibleColumns.includes(c) && this.allKeys.has(c) && !this.isInternalKey(c)
         );
-        const allWrapped =
-            visibleColumns.length > 0 && visibleColumns.every((col) => this.settings.wrapColumns.includes(col));
+        const allWrapped = visibleColumns.length > 0 && visibleColumns.every((col) => this.settings.wrapColumns.includes(col));
 
         // Update Wrap All checkbox
         const wrapAllCheckbox = this.toolbar.querySelector('.json-table-wrap-toggle input');
@@ -1408,10 +1385,7 @@ export class JsonTableComponent {
         );
 
         // Ensure fixed column is first
-        if (
-            !visibleOrderedColumns.includes(this.options.fixedFirstColumn) &&
-            this.allKeys.has(this.options.fixedFirstColumn)
-        ) {
+        if (!visibleOrderedColumns.includes(this.options.fixedFirstColumn) && this.allKeys.has(this.options.fixedFirstColumn)) {
             visibleOrderedColumns.unshift(this.options.fixedFirstColumn);
         }
 
@@ -1505,10 +1479,7 @@ export class JsonTableComponent {
             (c) => this.settings.visibleColumns.includes(c) && this.allKeys.has(c) && !this.isInternalKey(c)
         );
 
-        if (
-            !visibleOrderedColumns.includes(this.options.fixedFirstColumn) &&
-            this.allKeys.has(this.options.fixedFirstColumn)
-        ) {
+        if (!visibleOrderedColumns.includes(this.options.fixedFirstColumn) && this.allKeys.has(this.options.fixedFirstColumn)) {
             visibleOrderedColumns.unshift(this.options.fixedFirstColumn);
         }
 
@@ -1551,10 +1522,7 @@ export class JsonTableComponent {
             (c) => this.settings.visibleColumns.includes(c) && this.allKeys.has(c) && !this.isInternalKey(c)
         );
 
-        if (
-            !visibleOrderedColumns.includes(this.options.fixedFirstColumn) &&
-            this.allKeys.has(this.options.fixedFirstColumn)
-        ) {
+        if (!visibleOrderedColumns.includes(this.options.fixedFirstColumn) && this.allKeys.has(this.options.fixedFirstColumn)) {
             visibleOrderedColumns.unshift(this.options.fixedFirstColumn);
         }
 

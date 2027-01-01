@@ -21,7 +21,7 @@
     padding: 10px 12px;
     background: #fff;
     border-radius: 8px;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.08);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
 }
 
 .option-group {
@@ -93,7 +93,7 @@
     cursor: pointer;
 }
 
-.option-checkbox-item input[type="checkbox"] {
+.option-checkbox-item input[type='checkbox'] {
     width: 14px;
     height: 14px;
     accent-color: #3498db;
@@ -154,7 +154,9 @@
     font-family: 'Consolas', 'Monaco', monospace;
     font-size: 0.9em;
     resize: none;
-    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    transition:
+        border-color 0.2s ease,
+        box-shadow 0.2s ease;
 }
 
 .url-tool-textarea:focus {

@@ -59,7 +59,7 @@ const Bitmap2D = (size, _dataSource) => {
     return {
         size,
         _data,
-        get: (x, y) => x >= 0 && x < size && !!((_data[y * size + x]) & 1)
+        get: (x, y) => x >= 0 && x < size && !!(_data[y * size + x] & 1)
     };
 };
 
@@ -79,7 +79,10 @@ const correctionData = (version, totalBytes) => (correctionIndex) => {
     const g1s = gs - ecs;
     return {
         _capacityBytes: g1n * g1s + g2n * g1s + g2n,
-        _groups: [[g1n, g1s], [g2n, g1s + 1]],
+        _groups: [
+            [g1n, g1s],
+            [g2n, g1s + 1]
+        ],
         _ecSize: ecs
     };
 };
@@ -93,7 +96,7 @@ const masks = [
     (x, y) => ((x / 3) ^ (y >> 1)) & 1,
     (x, y) => (x & y & 1) + ((x * y) % 3),
     (x, y) => ((x & y) + ((x * y) % 3)) & 1,
-    (x, y) => ((x ^ y) + ((x * y) % 3)) & 1,
+    (x, y) => ((x ^ y) + ((x * y) % 3)) & 1
 ];
 
 // --- Error correction ---
@@ -203,8 +206,7 @@ const getPath = ({ size, _data }) => {
     return result;
 };
 
-const drawCode = ({ _data }, path, data) =>
-    path.forEach((p, bit) => (_data[p] = (data[bit >> 3] >> (~bit & 7)) & 1));
+const drawCode = ({ _data }, path, data) => path.forEach((p, bit) => (_data[p] = (data[bit >> 3] >> (~bit & 7)) & 1));
 
 const applyMask = ({ size, _data }, mask, maskId, ecLevel) => {
     for (let j = 0; j < size; ++j) {
@@ -250,11 +252,7 @@ const scoreCode = ({ size, _data }) => {
             }
         }
         if (i) {
-            for (
-                let j = size + i, last = (_data[i - 1] * 5) ^ _data[i];
-                j < size * size;
-                j += size
-            ) {
+            for (let j = size + i, last = (_data[i - 1] * 5) ^ _data[i]; j < size * size; j += size) {
                 const cur = (_data[j - 1] * 5) ^ _data[j];
                 score += !(((last | cur) & 1) | ((last ^ cur) & 4)) * 3;
                 last = cur;
@@ -365,4 +363,3 @@ export function generateQR(text, canvas, cellSize = 8) {
     const { modules, size } = generateQRModules(text);
     renderQRToCanvas(modules, size, canvas, cellSize);
 }
-

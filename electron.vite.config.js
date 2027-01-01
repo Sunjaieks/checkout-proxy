@@ -1,17 +1,18 @@
 import fs from 'node:fs';
 import { resolve } from 'path';
-import { defineConfig, externalizeDepsPlugin } from 'electron-vite';
+import { defineConfig } from 'electron-vite';
 
 export default defineConfig(({ command, mode }) => {
     fs.rmSync('dist-electron', { recursive: true, force: true });
     const isProduction = mode === 'production' || command === 'build';
     return {
         esbuild: {
-            drop: isProduction ? [] : ['console', 'debugger']
+            // Strip `console`/`debugger` only in production builds (keep them during dev).
+            drop: isProduction ? ['console', 'debugger'] : []
         },
         main: {
-            plugins: [externalizeDepsPlugin()],
             build: {
+                externalizeDeps: false,
                 minify: isProduction,
                 rollupOptions: {
                     input: {

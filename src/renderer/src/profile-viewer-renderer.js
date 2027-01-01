@@ -20,21 +20,20 @@ editor.setHighlightGutterLine(false);
 window.electronAPI.onLoadProfileViewer((profileJson, decided) => {
     try {
         const profile = JSON.parse(profileJson);
-        [
-            ...Object.values(profile?.proxy?.httpFixedRule || {}),
-            ...Object.values(profile?.proxy?.httpsFixedRule || {})
-        ].forEach((rule) => {
-            if (rule.rawHackRequest) {
-                delete rule.hackRequest;
-                if (rule.rawHackRequest.length > 0) rule.hackRequest = rule.rawHackRequest;
-                delete rule.rawHackRequest;
+        [...Object.values(profile?.proxy?.httpFixedRule || {}), ...Object.values(profile?.proxy?.httpsFixedRule || {})].forEach(
+            (rule) => {
+                if (rule.rawHackRequest) {
+                    delete rule.hackRequest;
+                    if (rule.rawHackRequest.length > 0) rule.hackRequest = rule.rawHackRequest;
+                    delete rule.rawHackRequest;
+                }
+                if (rule.rawHackResponse) {
+                    delete rule.hackResponse;
+                    if (rule.rawHackResponse.length > 0) rule.hackResponse = rule.rawHackResponse;
+                    delete rule.rawHackResponse;
+                }
             }
-            if (rule.rawHackResponse) {
-                delete rule.hackResponse;
-                if (rule.rawHackResponse.length > 0) rule.hackResponse = rule.rawHackResponse;
-                delete rule.rawHackResponse;
-            }
-        });
+        );
         ['color', 'fromGlobal', 'toBeDecided'].forEach((field) => delete profile[field]);
         editor.setValue(JSON.stringify({ name: profile.name, decided, ...profile }, null, 2), -1);
     } catch (err) {
@@ -49,6 +48,8 @@ document.getElementById('btnClose').addEventListener('click', () => {
 
 document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
+        // Skip closing the window if an inner widget (e.g. Ace search box) already consumed Escape.
+        if (event.defaultPrevented) return;
         event.preventDefault();
         window.electronAPI.closeWindow(PROFILE_VIEWER_WINDOW_NAME);
     }

@@ -111,7 +111,6 @@ export function tokenize(expression) {
                     break;
                 }
                 if (char === '(' || char === ')') break;
-
             }
 
             value += char;

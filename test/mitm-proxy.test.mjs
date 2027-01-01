@@ -37,7 +37,7 @@ function connectThroughProxy({ proxyPort, targetHost, targetPort = 443, caCertPe
             const onData = (chunk) => {
                 buf += chunk.toString();
                 if (buf.includes('\r\n\r\n')) {
-                    tcp.removeListener('data', onData);  // must remove before TLS
+                    tcp.removeListener('data', onData); // must remove before TLS
                     if (!buf.startsWith('HTTP/1.1 200')) {
                         reject(new Error(`CONNECT failed: ${buf.split('\r\n')[0]}`));
                         return;
@@ -47,7 +47,7 @@ function connectThroughProxy({ proxyPort, targetHost, targetPort = 443, caCertPe
                         servername: targetHost,
                         ALPNProtocols: ['h2', 'http/1.1'],
                         ca: caCertPem,
-                        rejectUnauthorized: true,
+                        rejectUnauthorized: true
                     });
                     tlsSock.on('secureConnect', () => resolve(tlsSock));
                     tlsSock.on('error', reject);
@@ -84,7 +84,7 @@ describe('MITM proxy (no SNICallback)', { timeout: TIMEOUT }, () => {
         proxy = await createMitmProxyAsync({
             caKey: rootCA.caKey,
             caCert: rootCA.caCert,
-            port: 0,
+            port: 0
         });
     });
 
@@ -101,7 +101,7 @@ describe('MITM proxy (no SNICallback)', { timeout: TIMEOUT }, () => {
         const tlsSock = await connectThroughProxy({
             proxyPort: proxy.port,
             targetHost: 'test.example.com',
-            caCertPem: rootCA.caCertPem,
+            caCertPem: rootCA.caCertPem
         });
         assert.ok(tlsSock.authorized, 'TLS should be authorized with our root CA');
         tlsSock.destroy();
@@ -111,13 +111,13 @@ describe('MITM proxy (no SNICallback)', { timeout: TIMEOUT }, () => {
         const tlsSock = await connectThroughProxy({
             proxyPort: proxy.port,
             targetHost: 'api.example.com',
-            caCertPem: rootCA.caCertPem,
+            caCertPem: rootCA.caCertPem
         });
 
         assert.equal(tlsSock.alpnProtocol, 'h2', `Expected ALPN h2, got ${tlsSock.alpnProtocol}`);
 
         const session = http2.connect('https://api.example.com', {
-            createConnection: () => tlsSock,
+            createConnection: () => tlsSock
         });
         session.on('error', () => {});
 
@@ -139,7 +139,7 @@ describe('MITM proxy (no SNICallback)', { timeout: TIMEOUT }, () => {
                 const sock = await connectThroughProxy({
                     proxyPort: proxy.port,
                     targetHost: host,
-                    caCertPem: rootCA.caCertPem,
+                    caCertPem: rootCA.caCertPem
                 });
                 const cn = sock.getPeerCertificate()?.subject?.CN;
                 sock.destroy();

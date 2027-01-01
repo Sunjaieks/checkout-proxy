@@ -57,7 +57,7 @@ describe('MCP server (Streamable HTTP, stateless JSON mode)', () => {
                 calls.start.push({ index, toBeDecided });
                 state = {
                     activeProfileIndex: index,
-                    profileName: index >= 0 ? profiles[index]?.name ?? null : null,
+                    profileName: index >= 0 ? (profiles[index]?.name ?? null) : null,
                     decided: toBeDecided,
                     isRunning: true
                 };
@@ -134,9 +134,10 @@ describe('MCP server (Streamable HTTP, stateless JSON mode)', () => {
                 'direct_connect',
                 'get_configuration',
                 'get_effective_profile',
+                'get_hack_function_guide',
                 'get_usage_guide',
-                'list_hack_functions',
                 'list_profiles',
+                'manage_hack_function',
                 'manage_profile',
                 'start_profile',
                 'stop_proxy'

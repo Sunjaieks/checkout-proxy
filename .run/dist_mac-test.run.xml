@@ -5,8 +5,10 @@
     <scripts>
       <script value="dist:mac-test" />
     </scripts>
-    <node-interpreter value="project" />
-    <envs />
+    <node-interpreter value="$USER_HOME$/.nvm/versions/node/v24.24.0/bin/node" />
+    <envs>
+      <env name="NODE_TLS_REJECT_UNAUTHORIZED" value="0" />
+    </envs>
     <EXTENSION ID="com.intellij.javascript.debugger.execution.StartBrowserRunConfigurationExtension">
       <browser with-js-debugger="true" />
     </EXTENSION>

@@ -10,16 +10,16 @@ export const AI_DESKTOP_WINDOW_NAME = 'ai-desktop';
 export const GENERATE_CERT_BUTTON_NAME = 'Create and Trust new CA';
 export const APPLY_DEFAULT_AI_DESKTOP = 'AI Desktop command/port is not configured; applied defaults automatically.';
 export const CONFIG_OUTDATED_MESSAGE =
-    'Configuration is outdated. This might cause potential issue. Please use [Edit Config(from main window)]->[Reset Options]->[Reset text area to factory config] to update your configuration.';
+    'Config version is mismatched. This might cause potential issue. Please use [Edit Config]->[Reset Options]->[Reset text area to factory config] to update your configuration.';
 export const ASK_TO_RENEW_CA = `Please retry [More]->[${GENERATE_CERT_BUTTON_NAME}].`;
 export const ASK_TO_RENEW_CA_LONG = `Please retry [More]->[${GENERATE_CERT_BUTTON_NAME}], otherwise browser may block the response.`;
 export const IGNORED_ERROR_CODE = { ERR_STREAM_PREMATURE_CLOSE: true, ECONNRESET: true };
 export const REPO_LINK = '';
 export const DOWNLOAD_LINK = `${REPO_LINK}/browse/dist/latest`;
 export const LATEST_JSON_URL = `${REPO_LINK}/raw/dist/latest.json`;
-//this token will expire on 2027-05
 export const BITBUCKET_TOKEN = '';
 export const CONSOLE_ROW_SIZE = 1000;
+export const MAX_BODY_STORAGE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB global byte budget for recorded request/response bodies
 export const HEADER_CHECKOUT_PROXY_USE_AGENT = 'checkout-proxy-use-agent';
 export const DEFAULT_GRACEFUL_TIMEOUT_MS = 100;
 export const MAX_HEADER_SIZE = 32 * 1024;
@@ -36,6 +36,10 @@ export const MCP_DEFAULT_HOST = '127.0.0.1';
 export const MCP_DEFAULT_PORT = 18888;
 export const MCP_ENDPOINT_PATH = '/mcp';
 export const MCP_SERVER_NAME = 'checkout-proxy-mcp';
+
+// Name of the built-in response hack function behind [Tools] -> [Evidence Mode]. The Tools
+// item is shown only while `reusableHackFunctions` still carries a function of this name.
+export const EVIDENCE_HACK_FUNCTION_NAME = 'injectEvidenceToolbarToBody';
 
 // AI Desktop (cloudcli) defaults. The AI Desktop tool launches a local AI GUI server via
 // `guiCommand` — a full command that may carry an inline env prefix, e.g.
@@ -87,7 +91,7 @@ export const AI_DESKTOP_HELP_HTML = `
                         background: rgba(52, 152, 219, 0.4);
                     }
                 </style>
-                <p><b style="font-size: 1.2em">AI Desktop</b> 🖥️ Open a local AI workspace from <b>Tools → AI Desktop</b>. It requires Node.js and <code>@cloudcli-ai/cloudcli</code> to be installed.</p>
+                <p><b style="font-size: 1.2em">AI Desktop</b> 🖥️ Open a local AI workspace from <b>Tools → AI Desktop</b>. It requires Node.js (v20+) and <code>@cloudcli-ai/cloudcli</code> to be installed.</p>
 
                 <p><b>Setup</b> ⚙️</p>
                 <ul>
@@ -127,6 +131,7 @@ export const STORE_DEFAULTS = {
         index: -9,
         decided: {}
     },
+    evidenceMode: false,
     requestConsole: {
         visibleColumns: ['timestamp', 'method', 'host', 'path', 'proxyUrl', 'code'],
         columnWidths: {

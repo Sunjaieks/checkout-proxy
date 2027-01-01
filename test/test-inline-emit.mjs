@@ -27,7 +27,7 @@ async function test1() {
         console.log(`  emit threw: ${e.message}`);
     }
 
-    await new Promise(r => setTimeout(r, 1000));
+    await new Promise((r) => setTimeout(r, 1000));
     h2Server.close();
     sock.destroy();
 }
@@ -68,7 +68,7 @@ async function test2() {
         console.log(`  write threw: ${e.message}`);
     }
 
-    await new Promise(r => setTimeout(r, 1000));
+    await new Promise((r) => setTimeout(r, 1000));
     h2Server.close();
     clientEnd.destroy();
     serverEnd.destroy();
@@ -96,8 +96,16 @@ async function test3() {
                 // This needs a connected socket... but we only have serverEnd
                 const clientEnd = new net.Socket();
                 // Wire them
-                clientEnd.on('data', (c) => { try { serverEnd.push(c); } catch {} });
-                serverEnd.on('data', (c) => { try { clientEnd.push(c); } catch {} });
+                clientEnd.on('data', (c) => {
+                    try {
+                        serverEnd.push(c);
+                    } catch {}
+                });
+                serverEnd.on('data', (c) => {
+                    try {
+                        clientEnd.push(c);
+                    } catch {}
+                });
                 return clientEnd;
             }
         });
@@ -110,7 +118,7 @@ async function test3() {
         console.log(`  http2.connect threw: ${e.message}`);
     }
 
-    await new Promise(r => setTimeout(r, 2000));
+    await new Promise((r) => setTimeout(r, 2000));
     h2Server.close();
 }
 

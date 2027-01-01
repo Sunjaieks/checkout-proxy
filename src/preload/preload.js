@@ -6,8 +6,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     importConfig: () => ipcRenderer.invoke('import-config'),
     exportConfig: () => ipcRenderer.invoke('export-config'),
     stopProxyServers: () => ipcRenderer.send('stop-proxy-servers'),
-    startProxyProfile: (index, toBeDecided) => ipcRenderer.send('start-proxy-profile', index, toBeDecided),
-    editProxyProfile: (index) => ipcRenderer.send('edit-proxy-profile', index),
+    startProxyProfile: (index, toBeDecided, name) => ipcRenderer.send('start-proxy-profile', index, toBeDecided, name),
+    editProxyProfile: (index, mode) => ipcRenderer.send('edit-proxy-profile', index, mode),
+    confirmRemoveProfile: (name) => ipcRenderer.invoke('confirm-remove-profile', name),
+    moveProfile: (index, step, name) => ipcRenderer.invoke('move-profile', index, step, name),
 
     // More popup actions
     openHelp: () => ipcRenderer.invoke('open-help'),
@@ -22,6 +24,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     openAiDesktop: () => ipcRenderer.invoke('open-ai-desktop'),
     getSystemProxyStatus: () => ipcRenderer.invoke('get-system-proxy-status'),
     toggleSystemProxy: (enable) => ipcRenderer.invoke('toggle-system-proxy', enable),
+    getEvidenceMode: () => ipcRenderer.invoke('get-evidence-mode'),
+    setEvidenceMode: (enable) => ipcRenderer.invoke('set-evidence-mode', enable),
 
     // Console window
     openConsole: () => ipcRenderer.send('open-console'),
@@ -37,10 +41,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getConsoleSettings: () => ipcRenderer.invoke('get-console-settings'),
     saveConsoleSettings: (settings) => ipcRenderer.invoke('save-console-settings', settings),
 
-    // Console request log listener
+    // Console request log listener (history uses pull-based `getConsoleAllLogs` to avoid `did-finish-load` race)
     onConsoleRequestLog: (callback) => ipcRenderer.on('console-request-log', (_event, logEntry) => callback(logEntry)),
     onConsoleRequestAllLogs: (callback) =>
         ipcRenderer.on('console-request-all-logs', (_event, logEntries) => callback(logEntries)),
+    getConsoleAllLogs: () => ipcRenderer.invoke('get-console-all-logs'),
     clearConsoleLogs: () => ipcRenderer.send('clear-console-logs'),
     getEntryBody: (entryId) => ipcRenderer.invoke('get-entry-body', entryId),
 
@@ -62,9 +67,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
     // Main process to Renderer(s)
     onConfigUpdated: (callback) =>
-        ipcRenderer.on('config-updated', (_event, config, profileColors, status) =>
-            callback(config, profileColors, status)
-        ),
+        ipcRenderer.on('config-updated', (_event, config, profileColors, status) => callback(config, profileColors, status)),
     onProxyStatusUpdate: (callback) => ipcRenderer.on('proxy-status-update', (_event, status) => callback(status)),
 
     openExternalLink: (url) => ipcRenderer.send('open-external-link', url),
@@ -74,8 +77,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getAppVersion: () => ipcRenderer.invoke('get-app-version'),
     closeWindow: (windowName) => ipcRenderer.send('close-window', windowName),
 
-    minifyFunction: (formattedFunctionString) => ipcRenderer.invoke('minify-function', formattedFunctionString),
-    formatFunction: (minifiedFunctionString) => ipcRenderer.invoke('format-function', minifiedFunctionString),
+    minifyFunction: (items) => ipcRenderer.invoke('minify-function', items),
+    formatFunction: (reusableHackFunctions) => ipcRenderer.invoke('format-function', reusableHackFunctions),
 
     // Update-related
     onUpdateAvailable: (callback) => ipcRenderer.on('update-available', (_event, updateInfo) => callback(updateInfo)),

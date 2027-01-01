@@ -10,21 +10,23 @@ const port = srv.address().port;
 const agent = new http.Agent({ keepAlive: true, timeout: 9000 });
 
 function doRequest(reqTimeout) {
-  return new Promise((resolve) => {
-    const opts = { host: '127.0.0.1', port, agent };
-    if (reqTimeout !== undefined) opts.timeout = reqTimeout;
-    const req = http.request(opts, (res) => {
-      const sock = req.socket;
-      const inFlight = sock.timeout; // socket timeout while the request is in flight
-      res.on('data', () => {});
-      res.on('end', () => setImmediate(() => {
-        const name = Object.keys(agent.freeSockets)[0];
-        const freed = agent.freeSockets[name]?.[0];
-        resolve({ reqTimeout, inFlight, freedTimeout: freed?.timeout, sameSocket: freed === sock });
-      }));
+    return new Promise((resolve) => {
+        const opts = { host: '127.0.0.1', port, agent };
+        if (reqTimeout !== undefined) opts.timeout = reqTimeout;
+        const req = http.request(opts, (res) => {
+            const sock = req.socket;
+            const inFlight = sock.timeout; // socket timeout while the request is in flight
+            res.on('data', () => {});
+            res.on('end', () =>
+                setImmediate(() => {
+                    const name = Object.keys(agent.freeSockets)[0];
+                    const freed = agent.freeSockets[name]?.[0];
+                    resolve({ reqTimeout, inFlight, freedTimeout: freed?.timeout, sameSocket: freed === sock });
+                })
+            );
+        });
+        req.end();
     });
-    req.end();
-  });
 }
 
 // Request #1: with req.timeout=300 -> in flight it should be 300 (req takes precedence); once returned to the pool it should go back to 9000 (agent)

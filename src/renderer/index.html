@@ -1,184 +1,212 @@
-<!DOCTYPE html>
+<!doctype html>
 <html>
-<head>
-    <meta charset="UTF-8">
-    <title>Checkout-Proxy</title>
-    <meta content="script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline';" http-equiv="Content-Security-Policy">
-    <link href="./style/styles.css" rel="stylesheet">
-</head>
-<body>
-<div class="container">
-    <div class="header">
-        <div class="title-group">
-            <button id="btnAiDesktop" class="btn-ai-desktop-icon" title="AI Desktop">
-                <svg class="btn-ai-svg" viewBox="0 0 24 24" id="Artwork" xmlns="http://www.w3.org/2000/svg" fill="#000000"><g id="SVGRepo_bgCarrier" stroke-width="0"></g><g id="SVGRepo_tracerCarrier" stroke-linecap="round" stroke-linejoin="round"></g><g id="SVGRepo_iconCarrier"><circle cx="12.76" cy="7.69" r="2.06" style="fill:#2c3e50"></circle><circle cx="11.24" cy="16.31" r="2.06" style="fill:#2c3e50"></circle><circle cx="16.31" cy="12.76" r="2.06" style="fill:#2c3e50"></circle><circle cx="7.69" cy="11.24" r="2.06" style="fill:#2c3e50"></circle><circle cx="9.06" cy="7.8" r="1.13" style="fill:#5b7a99"></circle><circle cx="14.94" cy="16.2" r="1.13" style="fill:#5b7a99"></circle><circle cx="7.8" cy="14.94" r="1.13" style="fill:#5b7a99"></circle><circle cx="16.2" cy="9.06" r="1.13" style="fill:#5b7a99"></circle><circle cx="11.17" cy="4.06" r="1.5" style="fill:#5b7a99"></circle><circle cx="12.83" cy="19.94" r="1.5" style="fill:#5b7a99"></circle><circle cx="4.06" cy="12.83" r="1.5" style="fill:#5b7a99"></circle><circle cx="19.94" cy="11.17" r="1.5" style="fill:#5b7a99"></circle><circle cx="16.54" cy="5.15" r="1.69" style="fill:#a3b8cc"></circle><circle cx="7.46" cy="18.85" r="1.69" style="fill:#a3b8cc"></circle><circle cx="5.23" cy="7.35" r="1.69" style="fill:#a3b8cc"></circle><circle cx="18.77" cy="16.65" r="1.69" style="fill:#a3b8cc"></circle></g></svg>
-            </button>
-            <h1 class="title">Checkout-Proxy</h1>
-        </div>
-        <div class="status-info">
-            <p style="display: flex; flex-direction: column;">
-                <span id="activeProfile" style="display: flex; align-items: center; justify-content: flex-end">
-                    <span style="margin-right: 4px">Active: </span>
-                    <span class="active-profile-name" id="activeProfileName">None</span>
-                    <span class="indicator" id="activeProfileIndicator"></span>
-                </span>
-                <span id="activePlaceholder"></span>
-            </p>
-            <p id="app-port">app port: <span id="httpPort">N/A</span><span id="httpsPort"></span>
-            </p>
-            <p id="app-version-display">Version: loading...</p>
-        </div>
-    </div>
+    <head>
+        <meta charset="UTF-8" />
+        <title>Checkout-Proxy</title>
+        <meta
+            content="script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline';"
+            http-equiv="Content-Security-Policy"
+        />
+        <link href="./style/styles.css" rel="stylesheet" />
+    </head>
+    <body>
+        <div class="container">
+            <div class="header">
+                <div class="title-group">
+                    <button id="btnAiDesktop" class="btn-ai-desktop-icon" title="AI Desktop">
+                        <svg
+                            class="btn-ai-svg"
+                            viewBox="0 0 24 24"
+                            id="Artwork"
+                            xmlns="http://www.w3.org/2000/svg"
+                            fill="#000000"
+                        >
+                            <g id="SVGRepo_bgCarrier" stroke-width="0"></g>
+                            <g id="SVGRepo_tracerCarrier" stroke-linecap="round" stroke-linejoin="round"></g>
+                            <g id="SVGRepo_iconCarrier">
+                                <circle cx="12.76" cy="7.69" r="2.06" style="fill: #2c3e50"></circle>
+                                <circle cx="11.24" cy="16.31" r="2.06" style="fill: #2c3e50"></circle>
+                                <circle cx="16.31" cy="12.76" r="2.06" style="fill: #2c3e50"></circle>
+                                <circle cx="7.69" cy="11.24" r="2.06" style="fill: #2c3e50"></circle>
+                                <circle cx="9.06" cy="7.8" r="1.13" style="fill: #5b7a99"></circle>
+                                <circle cx="14.94" cy="16.2" r="1.13" style="fill: #5b7a99"></circle>
+                                <circle cx="7.8" cy="14.94" r="1.13" style="fill: #5b7a99"></circle>
+                                <circle cx="16.2" cy="9.06" r="1.13" style="fill: #5b7a99"></circle>
+                                <circle cx="11.17" cy="4.06" r="1.5" style="fill: #5b7a99"></circle>
+                                <circle cx="12.83" cy="19.94" r="1.5" style="fill: #5b7a99"></circle>
+                                <circle cx="4.06" cy="12.83" r="1.5" style="fill: #5b7a99"></circle>
+                                <circle cx="19.94" cy="11.17" r="1.5" style="fill: #5b7a99"></circle>
+                                <circle cx="16.54" cy="5.15" r="1.69" style="fill: #a3b8cc"></circle>
+                                <circle cx="7.46" cy="18.85" r="1.69" style="fill: #a3b8cc"></circle>
+                                <circle cx="5.23" cy="7.35" r="1.69" style="fill: #a3b8cc"></circle>
+                                <circle cx="18.77" cy="16.65" r="1.69" style="fill: #a3b8cc"></circle>
+                            </g>
+                        </svg>
+                    </button>
+                    <h1 class="title">Checkout-Proxy</h1>
+                </div>
+                <div class="status-info">
+                    <p style="display: flex; flex-direction: column">
+                        <span id="activeProfile" style="display: flex; align-items: center; justify-content: flex-end">
+                            <span style="margin-right: 4px">Active: </span>
+                            <span class="active-profile-name" id="activeProfileName">None</span>
+                            <span class="indicator" id="activeProfileIndicator"></span>
+                        </span>
+                        <span id="activePlaceholder"></span>
+                    </p>
+                    <p id="app-port">app port: <span id="httpPort">N/A</span><span id="httpsPort"></span></p>
+                    <p id="app-version-display">Version: loading...</p>
+                </div>
+            </div>
 
-    <div class="buttons-panel">
-        <button id="btnMainMoreOptions" class="button-common">More</button>
-        <button id="btnEditConfig" class="button-common">Edit Config</button>
-        <button id="btnTools" class="button-common">Tools</button>
-        <button id="btnConsole" class="button-common">Console</button>
-        <button id="btnDirectConnect" class="button-common">Direct Connect</button>
-        <button id="btnStopProxy" class="button-common">Stop</button>
-    </div>
+            <div class="buttons-panel">
+                <button id="btnMainMoreOptions" class="button-common">More</button>
+                <button id="btnEditConfig" class="button-common">Edit Config</button>
+                <button id="btnTools" class="button-common">Tools</button>
+                <button id="btnConsole" class="button-common">Console</button>
+                <button id="btnDirectConnect" class="button-common">Direct Connect</button>
+                <button id="btnStopProxy" class="button-common">Stop</button>
+            </div>
 
-    <p id="statusMessage"></p>
-    <div class="profiles-area" id="profilesArea">
-        <div class="profiles-area-inner">
-        </div>
-    </div>
-</div>
-<div class="overlay" id="placeholder-overlay">
-    <div class="popover" id="placeholder-dialog">
-        <div class="popover-content">
-            <div id="placeholder-inputs">
+            <p id="statusMessage"></p>
+            <div class="profiles-area" id="profilesArea">
+                <div class="profiles-area-inner"></div>
             </div>
         </div>
-        <div class="popover-actions">
-            <div id="placeholder-ok-btn" tabindex="0">OK</div>
-        </div>
-    </div>
-</div>
-<div id="placeholder-options-host"></div>
-<div class="overlay" id="more-overlay">
-    <div class="popover more-popup" id="more-popup">
-        <div class="more-popup-title">More Options</div>
-        <div class="more-popup-content">
-            <button class="more-popup-btn" id="more-import-config">
-                <span class="more-popup-btn-icon">📥</span>
-                Import Config
-            </button>
-            <button class="more-popup-btn" id="more-export-config">
-                <span class="more-popup-btn-icon">📤</span>
-                Export Config
-            </button>
-            <div class="more-popup-divider"></div>
-            <button class="more-popup-btn" id="more-open-help">
-                <span class="more-popup-btn-icon">❓</span>
-                Open Help Window
-            </button>
-            <button class="more-popup-btn" id="more-generate-ca">
-                <span class="more-popup-btn-icon">🔐</span>
-                Create and Trust new CA
-            </button>
-            <button class="more-popup-btn" id="more-download-ca">
-                <span class="more-popup-btn-icon">📜</span>
-                Download CA Certificate
-            </button>
-            <button class="more-popup-btn" id="more-show-ca-link">
-                <span class="more-popup-btn-icon">🔗</span>
-                Show Download Link of CA
-            </button>
-            <div class="more-popup-divider"></div>
-            <button class="more-popup-btn" id="more-clear-cache">
-                <span class="more-popup-btn-icon">🗑️</span>
-                Clear App Cache
-            </button>
-            <button class="more-popup-btn" id="more-check-update">
-                <span class="more-popup-btn-icon">🔄</span>
-                Check for Update
-            </button>
-        </div>
-    </div>
-    <div class="qr-popup" id="qr-popup" style="display:none">
-        <div class="qr-link" id="qr-link"></div>
-        <canvas id="qr-canvas"></canvas>
-        <div class="qr-steps">
-            <div class="qr-step">① Set this app to listen on <strong>0.0.0.0</strong> and <strong>start</strong>  proxy</div>
-            <div class="qr-step">② Connect PC and mobile device to the <strong>same WiFi network</strong></div>
-            <div class="qr-step">③ <strong>Scan</strong> the QR code to download and install the certificate</div>
-        </div>
-    </div>
-</div>
-<div class="overlay" id="tools-overlay">
-    <div class="tools-popup" id="tools-popup">
-        <div class="tools-popup-title">Tools</div>
-        <div class="tools-popup-content">
-            <button class="tools-popup-btn tools-btn-url" id="tools-url-encode">
-                <span class="tools-popup-btn-icon">🔗</span>
-                <span class="tools-popup-btn-text">
-                    <span class="tools-popup-btn-name">Encode and Decode</span>
-                    <span class="tools-popup-btn-desc">md5/url/unicode/base64 supported</span>
-                </span>
-            </button>
-            <button class="tools-popup-btn tools-btn-ai" id="tools-ai-desktop">
-                <span class="tools-popup-btn-icon">🤖</span>
-                <span class="tools-popup-btn-text">
-                    <span class="tools-popup-btn-name">AI Desktop</span>
-                    <span class="tools-popup-btn-desc"> AI workspace with GUI</span>
-                </span>
-            </button>
-            <button class="tools-popup-btn tools-btn-proxy" id="tools-toggle-proxy">
-                <span class="tools-popup-btn-icon">🧭</span>
-                <span class="tools-popup-btn-text">
-                    <span class="tools-popup-btn-name">Toggle System Proxy</span>
-                    <span class="tools-popup-btn-desc" id="tools-proxy-status">Status: Checking...</span>
-                </span>
-            </button>
-        </div>
-    </div>
-</div>
-<div class="overlay" id="ai-help-overlay">
-    <div class="tools-popup ai-help-popup" id="ai-help-popup">
-        <div class="tools-popup-title">⚠️ Could not start AI Desktop</div>
-        <div class="ai-help-popup-content">
-            <div class="ai-help-body" id="ai-help-body"></div>
-            <div class="ai-help-details" id="ai-help-details" style="display:none">
-                <details>
-                    <summary>Show error details</summary>
-                    <pre id="ai-help-detail-text"></pre>
-                </details>
+        <div class="overlay" id="placeholder-overlay">
+            <div class="popover" id="placeholder-dialog">
+                <div class="popover-content">
+                    <div id="placeholder-inputs"></div>
+                </div>
+                <div class="popover-actions">
+                    <div id="placeholder-ok-btn" tabindex="0">OK</div>
+                </div>
             </div>
         </div>
-        <div class="ai-help-footer">
-            <button class="ai-help-close-btn" id="ai-help-close-btn">Close</button>
+        <div id="placeholder-options-host"></div>
+        <div class="overlay" id="more-overlay">
+            <div class="popover more-popup" id="more-popup">
+                <div class="more-popup-title">More Options</div>
+                <div class="more-popup-content">
+                    <button class="more-popup-btn" id="more-import-config">
+                        <span class="more-popup-btn-icon">📥</span>
+                        Import Config
+                    </button>
+                    <button class="more-popup-btn" id="more-export-config">
+                        <span class="more-popup-btn-icon">📤</span>
+                        Export Config
+                    </button>
+                    <div class="more-popup-divider"></div>
+                    <button class="more-popup-btn" id="more-open-help">
+                        <span class="more-popup-btn-icon">❓</span>
+                        Open Help Window
+                    </button>
+                    <button class="more-popup-btn" id="more-generate-ca">
+                        <span class="more-popup-btn-icon">🔐</span>
+                        Create and Trust new CA
+                    </button>
+                    <button class="more-popup-btn" id="more-download-ca">
+                        <span class="more-popup-btn-icon">📜</span>
+                        Download CA Certificate
+                    </button>
+                    <button class="more-popup-btn" id="more-show-ca-link">
+                        <span class="more-popup-btn-icon">🔗</span>
+                        Show Download Link of CA
+                    </button>
+                    <div class="more-popup-divider"></div>
+                    <button class="more-popup-btn" id="more-clear-cache">
+                        <span class="more-popup-btn-icon">🗑️</span>
+                        Clear App Cache
+                    </button>
+                    <button class="more-popup-btn" id="more-check-update">
+                        <span class="more-popup-btn-icon">🔄</span>
+                        Check for Update
+                    </button>
+                </div>
+            </div>
+            <div class="qr-popup" id="qr-popup" style="display: none">
+                <div class="qr-link" id="qr-link"></div>
+                <canvas id="qr-canvas"></canvas>
+                <div class="qr-steps">
+                    <div class="qr-step">
+                        ① Set this app to listen on <strong>0.0.0.0</strong> and <strong>start</strong> proxy
+                    </div>
+                    <div class="qr-step">② Connect PC and mobile device to the <strong>same WiFi network</strong></div>
+                    <div class="qr-step">③ <strong>Scan</strong> the QR code to download and install the certificate</div>
+                </div>
+            </div>
         </div>
-    </div>
-</div>
-<div class="overlay" id="update-overlay">
-    <div class="update-notification" id="update-notification">
-        <div class="update-header">
-            <div class="update-icon">🎉</div>
-            <h2 class="update-title">New Update Available!</h2>
+        <div class="overlay" id="tools-overlay">
+            <div class="tools-popup" id="tools-popup">
+                <div class="tools-popup-title">Tools</div>
+                <div class="tools-popup-content">
+                    <button class="tools-popup-btn tools-btn-url" id="tools-url-encode">
+                        <span class="tools-popup-btn-icon">🔗</span>
+                        <span class="tools-popup-btn-text">
+                            <span class="tools-popup-btn-name">Encode and Decode</span>
+                            <span class="tools-popup-btn-desc">md5/url/unicode/base64</span>
+                        </span>
+                    </button>
+                    <button class="tools-popup-btn tools-btn-ai" id="tools-ai-desktop">
+                        <span class="tools-popup-btn-icon">🤖</span>
+                        <span class="tools-popup-btn-text">
+                            <span class="tools-popup-btn-name">AI Desktop</span>
+                            <span class="tools-popup-btn-desc"> AI workspace with GUI</span>
+                        </span>
+                    </button>
+                    <button class="tools-popup-btn tools-btn-proxy" id="tools-toggle-proxy">
+                        <span class="tools-popup-btn-icon">🧭</span>
+                        <span class="tools-popup-btn-text">
+                            <span class="tools-popup-btn-name">Toggle System Proxy</span>
+                            <span class="tools-popup-btn-desc" id="tools-proxy-status">Status: Checking...</span>
+                        </span>
+                    </button>
+                    <button class="tools-popup-btn tools-btn-evidence" id="tools-evidence-mode" hidden>
+                        <span class="tools-popup-btn-icon">📸</span>
+                        <span class="tools-popup-btn-text">
+                            <span class="tools-popup-btn-name">Evidence Mode</span>
+                            <span class="tools-popup-btn-desc" id="tools-evidence-status">Status: Checking...</span>
+                        </span>
+                    </button>
+                </div>
+            </div>
         </div>
-        <div class="update-content">
-            <p class="update-message">
-                Version <strong id="update-version">0.0.0</strong> is now available.
-            </p>
-            <p class="update-current">
-                You're currently on version <span id="current-version">0.0.0</span>
-            </p>
+        <div class="overlay" id="ai-help-overlay">
+            <div class="tools-popup ai-help-popup" id="ai-help-popup">
+                <div class="tools-popup-title">⚠️ Could not start AI Desktop</div>
+                <div class="ai-help-popup-content">
+                    <div class="ai-help-body" id="ai-help-body"></div>
+                    <div class="ai-help-details" id="ai-help-details" style="display: none">
+                        <details>
+                            <summary>Show error details</summary>
+                            <pre id="ai-help-detail-text"></pre>
+                        </details>
+                    </div>
+                </div>
+                <div class="ai-help-footer">
+                    <button class="ai-help-close-btn" id="ai-help-close-btn">Close</button>
+                </div>
+            </div>
         </div>
-        <div class="update-actions">
-            <button class="update-btn update-btn-primary" id="update-download-btn">
-                <span>🚀</span> Check New Features & Download
-            </button>
-            <button class="update-btn update-btn-secondary" id="update-skip-btn">
-                Skip This Version
-            </button>
-            <button class="update-btn update-btn-tertiary" id="update-snooze-btn">
-                Snooze for 21 Days
-            </button>
+        <div class="overlay" id="update-overlay">
+            <div class="update-notification" id="update-notification">
+                <div class="update-header">
+                    <div class="update-icon">🎉</div>
+                    <h2 class="update-title">New Update Available!</h2>
+                </div>
+                <div class="update-content">
+                    <p class="update-message">Version <strong id="update-version">0.0.0</strong> is now available.</p>
+                    <p class="update-current">You're currently on version <span id="current-version">0.0.0</span></p>
+                </div>
+                <div class="update-actions">
+                    <button class="update-btn update-btn-primary" id="update-download-btn">
+                        <span>🚀</span> Check New Features & Download
+                    </button>
+                    <button class="update-btn update-btn-secondary" id="update-skip-btn">Skip This Version</button>
+                    <button class="update-btn update-btn-tertiary" id="update-snooze-btn">Snooze for 21 Days</button>
+                </div>
+            </div>
         </div>
-    </div>
-</div>
-<script src="./src/renderer.js" type="module"></script>
-</body>
+        <script src="./src/renderer.js" type="module"></script>
+    </body>
 </html>
